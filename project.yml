@@ -59,6 +59,7 @@ targets:
         LSUIElement: true
         NSLocalNetworkUsageDescription: SideExtend connects to your iPad or iPhone over the local network in WiFi mode.
         NSBonjourServices: ["_opensidecar._tcp", "_duopair._tcp", "_duoconnect._tcp", "_duostream._tcp"]
+        SideExtendRemoteRelay: "$(SIDEEXTEND_REMOTE_RELAY)"
         LSApplicationCategoryType: public.app-category.utilities
         # SideExtend feeds are release assets, independent of website deployment.
         SUFeedURL: https://github.com/matthewjgl/duo-display/releases/latest/download/appcast.xml
@@ -72,6 +73,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.matthewjgl.duodisplay.mac
         PRODUCT_NAME: SideExtend
         BUNDLE_DISPLAY_NAME: SideExtend
+        SIDEEXTEND_REMOTE_RELAY: ""
         SWIFT_OBJC_BRIDGING_HEADER: Mac/OpenSidecarMac-Bridging-Header.h
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_ENTITLEMENTS: Mac/OpenSidecarMac.entitlements
@@ -106,6 +108,7 @@ targets:
       - Mac/Log.swift
       - Mac/LogPolicies.swift
       - Mac/CheckForUpdatesView.swift
+      - Mac/MacTheme.swift
     dependencies:
       - package: Sparkle
     info:
@@ -155,6 +158,7 @@ targets:
       - Mac/DisplayArrangement.swift
       - Mac/OriginRestore.swift
       - Mac/StreamConfiguration.swift
+      - Mac/RemoteDisplayMode.swift
       - Mac/VirtualCanvasSizing.swift
       - Mac/PhoneInfo.swift
       - Mac/DesktopPolicy.swift
@@ -162,6 +166,11 @@ targets:
       - Mac/AndroidUSBFunction.swift
       - Mac/TransportFailover.swift
       - Mac/DeviceSetup.swift
+      - Mac/PhoneConnectRouting.swift
+      - Mac/PointerFeedback.swift
+      - Mac/PhoneAudioEncoder.swift
+      - Mac/LocalNetworkStatus.swift
+      - Mac/MacTheme.swift
       - Mac/DeviceNames.swift
       - Shared/DeviceName.swift
       - Mac/USBPeerProbe.swift
@@ -170,10 +179,29 @@ targets:
       - Mac/LogPolicies.swift
       - Shared/MacConnectionOptions.swift
       - Shared/RemoteKeyboard.swift
+      - Shared/DeskKeyboard.swift
       - Shared/PhoneDisplayArrangement.swift
       - Shared/PhoneArrangementPreview.swift
       - Shared/PhoneUIComponents.swift
+      - Shared/PhoneHomeDashboard.swift
+      - Shared/PhoneHomeArtwork.swift
+      - Shared/DesktopConnectionRoute.swift
+      - Shared/MacHomeWidgetState.swift
+      - Shared/MacScreenPreview.swift
+      - Shared/MacWidgetStore.swift
+      - iOSWidget/SideExtendWidgetViews.swift
+      - iOSWidget/Assets.xcassets
+      - Shared/SessionControlPanel.swift
       - Shared/TrackpadInput.swift
+      - Shared/LocalPointer.swift
+      - Shared/PhoneStreamingOptions.swift
+      - Shared/PhoneAudioPacket.swift
+      - Shared/PhoneClipboardItem.swift
+      - Shared/DisplayViewing.swift
+      - Shared/RemoteAccess.swift
+      - Shared/RemoteHostCoordinator.swift
+      - Shared/RemoteAccessClient.swift
+      - Shared/RemoteQRPairing.swift
       - Shared/Protocol.swift
       - Shared/TransportSwitch.swift
       - Shared/ConnectionIndicator.swift
@@ -217,14 +245,27 @@ targets:
     sources:
       - iOS
       - Shared
+    dependencies:
+      - target: SideExtendWidget
+        embed: true
+    entitlements:
+      path: iOS/SideExtend.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.matthewjgl.duodisplay]
     info:
       path: iOS/Info.plist
       properties:
+        NSCameraUsageDescription: SideExtend uses the camera only to scan the pairing QR code shown by SideExtend on your Mac.
+        # The session panel's Screenshot opens the share sheet; Save Image needs this.
+        NSPhotoLibraryAddUsageDescription: Save screenshots of your Mac to Photos.
         CFBundleDisplayName: SideExtend
         CFBundleName: SideExtend
         CFBundleIconName: AppIcon
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleURLTypes:
+          - CFBundleURLName: com.matthewjgl.duodisplay.ios.widget
+            CFBundleURLSchemes: [sideextend-widget]
         # The stream uses no encryption of its own, so the export-compliance
         # answer is "no"; this skips the per-build question in App Store Connect.
         ITSAppUsesNonExemptEncryption: false
@@ -251,3 +292,37 @@ targets:
         PRODUCT_MODULE_NAME: DuoDisplayIOS
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS: ["-weak_framework", "AppIntents", "-weak_framework", "_AppIntents_SwiftUI"]
+  SideExtendWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - iOSWidget/SideExtendWidget.swift
+      - iOSWidget/SideExtendWidgetViews.swift
+      - iOSWidget/PrivacyInfo.xcprivacy
+      - iOSWidget/Assets.xcassets
+      - Shared/MacHomeWidgetState.swift
+      - Shared/MacScreenPreview.swift
+      - Shared/DesktopConnectionRoute.swift
+      - Shared/PhoneHomeArtwork.swift
+    info:
+      path: iOSWidget/Info.plist
+      properties:
+        CFBundleDisplayName: SideExtend Widget
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: iOSWidget/SideExtendWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.matthewjgl.duodisplay]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.matthewjgl.duodisplay.ios.widget
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        # Quick Action's configuration needs App Intents (iOS 16+). Weak
+        # linking keeps the extension loading on iOS 15.
+        OTHER_LDFLAGS: ["-weak_framework", "AppIntents"]

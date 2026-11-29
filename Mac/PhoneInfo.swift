@@ -25,6 +25,14 @@ struct PhoneInfo: Decodable {
                           // absent on older receivers → legacy facts
     let name: String?       // the receiver's announced name (PROTOCOL.md 6.9);
     let nameSource: String? //  absent on older receivers
+    let session: String?    // "remote" for a Remote Control session; absent = local
+    let phoneStreamingOptions: String?
+    let remoteMatchesDisplay: Bool?  // opt-in from a compatible Remote Control receiver
+
+    var streamingOptions: PhoneStreamingOptions? {
+        guard let encoded = phoneStreamingOptions, encoded.utf8.count <= 3000 else { return nil }
+        return PhoneStreamingOptions.decode(Data(base64Encoded: encoded))
+    }
 
     var kind: String { device ?? "device" }
     var protocolVersion: Int { pv ?? WireProtocol.assumedWhenAbsent }

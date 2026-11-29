@@ -22,8 +22,11 @@ struct MacConnectionOption: Identifiable, Equatable {
             let matches = nearby.filter { key($0.name) == key(peer.name) }
             let unique = matches.count == 1 && remembered.filter { key($0.name) == key(peer.name) }.count == 1
             if unique { consumed.insert(matches[0].token) }
-            let action: MacConnectionAction = available.contains(peer.id) ? .connect(peer.id) : unique ? .pair(matches[0].token) : .search
-            let detail = available.contains(peer.id) ? "Ready to connect" : unique ? "Verify pairing on both devices" : "Not nearby — check the same Wi-Fi"
+            // An approved Mac remains a Connect action while discovery ages or
+            // restarts. The intent refreshes signed discovery; a name match
+            // must never turn an everyday reconnect into a new pairing flow.
+            let action: MacConnectionAction = .connect(peer.id)
+            let detail = available.contains(peer.id) ? "Ready to connect" : "Connect to refresh availability"
             return Self(id:"trusted:"+peer.id,name:peer.name,detail:connected ? "Display connected" : detail,action:connected ? .none : action)
         }
         rows += nearby.filter { !consumed.contains($0.token) }.map {
@@ -33,3 +36,13 @@ struct MacConnectionOption: Identifiable, Equatable {
     }
     func enabled(busy: Bool, connected: Bool) -> Bool { !busy && !connected && action != .none }
 }
+
+
+enum SecondDisplayRoute {
+    case nearby, awayFromHome
+
+    static func preferred(nearby: Bool, hasRelay: Bool) -> Self {
+        nearby || !hasRelay ? .nearby : .awayFromHome
+    }
+}
+

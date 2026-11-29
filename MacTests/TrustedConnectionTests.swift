@@ -4,8 +4,111 @@ import CryptoKit
 import AVFoundation
 import Combine
 
+/// The Mac app's session coordinator, replaced by a scripted paired-TLS sender:
+/// the production handler (`PhoneConnectRouting.handle`) decides; `start` opens
+/// the stream. No reverse `_opensidecar` record exists, no owner capture/input.
+@MainActor private final class ScriptedStreamHost: PhoneConnectHost {
+    var phoneConnectCaptureAllowed = true
+    var phoneConnectInputAllowed = true
+    var bindings: [String: String] = [:]
+    var covering: PhoneConnectRouting.Existing?
+    var starts: [(receiverID: String, peer: String, endpoint: NWEndpoint, viaLegacy: Bool)] = []
+    var logs: [String] = []
+    let start: (NWEndpoint) -> Void
+    init(start: @escaping (NWEndpoint) -> Void) { self.start = start }
+    func legacyServiceVisible(receiverID: String) -> Bool { false }
+    func coveringSession(receiverID: String) -> PhoneConnectRouting.Existing? { covering }
+    func boundPeer(receiverID: String) -> String? { bindings[receiverID] }
+    func recordBinding(receiverID: String, peer: String) { bindings[receiverID] = peer }
+    func endSession(id: String) { covering = nil }
+    func startPhoneInitiated(receiverID: String, peer: String, endpoint: NWEndpoint, viaLegacyService: Bool, preferVerifiedUSB: Bool) {
+        starts.append((receiverID, peer, endpoint, viaLegacyService))
+        covering = .init(id: PairedWiFiRoute.sessionPrefix + receiverID, failed: false, onUSB: false, peer: peer,
+                         pending: true, endpoint: endpoint)
+        start(endpoint)
+    }
+    func logPhoneConnect(_ line: String) { logs.append(line) }
+}
+
 @MainActor
 final class TrustedConnectionTests: XCTestCase {
+    func testWidgetSnapshotNeedsAFreshPairedLANProofAndStartsNoSession() async throws {
+        let key = SymmetricKey(size: .bits256)
+        let suite = "WidgetSnapshotAuthorization-\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let mac = TrustedConnections(ownID: "mac", lookup: { $0 == "phone" ? key : nil },
+                                     peers: { ["phone"] }, preferences: preferences)
+        let phone = TrustedConnections(ownID: "phone", lookup: { $0 == "mac" ? key : nil },
+                                       preferences: preferences)
+        let wrongKey = SymmetricKey(size: .bits256)
+        let untrusted = TrustedConnections(ownID: "phone", lookup: { _ in wrongKey }, preferences: preferences)
+        defer { mac.shutdown(); phone.shutdown(); untrusted.shutdown(); preferences.removePersistentDomain(forName: suite) }
+        let image = try XCTUnwrap(MacScreenPreview.fixtureImage())
+        let jpeg = try XCTUnwrap(MacScreenPreview.jpeg(image))
+        XCTAssertGreaterThan(jpeg.count, 4096, "The JPEG travels outside the existing bounded JSON frame")
+        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: jpeg, capturedAt: Date()))
+        var requests = 0
+        var allowed = true
+        mac.widgetSnapshotHandler = { peer in
+            XCTAssertEqual(peer, "phone")
+            requests += 1
+            return allowed ? .success(snapshot) : .failure(.init("Snapshots are turned off."))
+        }
+        mac.serve(name: "Widget snapshot test") { _, _, _ in
+            XCTFail("Snapshot refresh must not authorize a display session")
+            return "Unexpected display request"
+        }
+        for _ in 0..<100 {
+            if mac.listeningPort(for: "phone") != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let port = try XCTUnwrap(mac.listeningPort(for: "phone"))
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
+        let received = try await phone.requestWidgetSnapshot(from: "mac", endpoint: endpoint)
+        XCTAssertEqual(received, snapshot)
+        XCTAssertEqual(requests, 1)
+        do {
+            _ = try await untrusted.requestWidgetSnapshot(from: "mac", endpoint: endpoint)
+            XCTFail("A different pairing key cannot reach the snapshot handler")
+        } catch {
+            XCTAssertEqual(requests, 1)
+        }
+        allowed = false
+        do {
+            _ = try await phone.requestWidgetSnapshot(from: "mac", endpoint: endpoint)
+            XCTFail("The phone should receive a denial without image bytes")
+        } catch {
+            XCTAssertEqual(error as? MacWidgetSnapshot.Failure, .init("Snapshots are turned off."))
+            XCTAssertEqual(requests, 2)
+        }
+    }
+
+    func testRemoteStatusReplyRoundTripsMacStatusAndOlderRepliesParseEmpty() throws {
+        func wire(_ reply: TrustedConnections.RemoteReply) throws -> TrustedConnections.RemoteReply {
+            let data = try JSONSerialization.data(withJSONObject: reply.object)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return try XCTUnwrap(TrustedConnections.RemoteReply.parse(object))
+        }
+        let laptop = MacStatusReport(battery: .init(percent: 92, charging: true), link: .wifi(generation: "6E"))
+        XCTAssertEqual(try wire(.init(error: nil, relay: nil, status: laptop)).status, laptop)
+        let desktop = MacStatusReport(link: .ethernet)
+        XCTAssertEqual(try wire(.init(error: nil, relay: nil, status: desktop)).status, desktop)
+        let declined = try wire(.init(error: "Remote Control is off for this phone on the Mac.", relay: nil, status: laptop))
+        XCTAssertEqual(declined.error, "Remote Control is off for this phone on the Mac.")
+        XCTAssertEqual(declined.status, laptop)
+
+        let older = try XCTUnwrap(TrustedConnections.RemoteReply.parse(["accepted": true]))
+        XCTAssertNil(older.status.battery, "a Mac without the fields reports no battery")
+        XCTAssertNil(older.status.link, "a Mac without the fields reports no link")
+        let malformed = try XCTUnwrap(TrustedConnections.RemoteReply.parse(
+            ["accepted": true, "battery": 140, "charging": true, "link": "fiber", "wifiGeneration": "6E"]))
+        XCTAssertEqual(malformed.status, MacStatusReport())
+        let unknownGeneration = try XCTUnwrap(TrustedConnections.RemoteReply.parse(
+            ["accepted": true, "link": "wifi", "wifiGeneration": "9"]))
+        XCTAssertEqual(unknownGeneration.status.link, .wifi(generation: nil))
+        XCTAssertNil(TrustedConnections.RemoteReply.parse(["battery": 50]), "a reply without accepted is invalid")
+    }
+
     /// The integration stream starts with an actual TCP pairing exchange and
     /// matching-code approval on both coordinators. Secrets are injected into
     /// the subsequent app transport, rather than stored in the real Keychain.
@@ -142,6 +245,7 @@ final class TrustedConnectionTests: XCTestCase {
         let frame = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/paired-frame.h264"))
         var sender: NWConnection?
         var requests = 0
+        var requestedPorts:[NWEndpoint.Port] = []
         func read(_ c: NWConnection) {
             c.receive(minimumIncompleteLength: 4, maximumLength: 4) { header, _, _, error in
                 guard error == nil, let header, header.count == 4 else { return }
@@ -175,7 +279,10 @@ final class TrustedConnectionTests: XCTestCase {
                         c.send(content:packet,completion:.contentProcessed{_ in})
                         shortcutDelivered.fulfill()
                     }
+                    if object["type"] as? String == PointerWire.sync { XCTFail("no pointer session without the Mac's capability") }
                     if object["type"] as? String == "trackpad" {
+                        // This Mac's welcome offers no pointerAck: the legacy wire is unchanged.
+                        XCTAssertNil(object["q"]); XCTAssertNil(object["n"]); XCTAssertNil(object["ex"]); XCTAssertNil(object["pid"])
                         let action = object["action"] as? String ?? ""
                         injector.handleTrackpad(action: action, dx: object["dx"] as? Double ?? 0, dy: object["dy"] as? Double ?? 0)
                         if action == "move" {
@@ -242,14 +349,24 @@ final class TrustedConnectionTests: XCTestCase {
                 }
             }
         }
-        mac.serve(name: "QA Mac") { peer, id, endpoint in
-            requests += 1
-            XCTAssertEqual(peer, "phone"); XCTAssertEqual(id, StreamReceiver.installID)
-            let c = NWConnection(to: endpoint, using: PairedTransport.parameters(key: key, identity: TrustedConnections.identity("mac", "phone")))
+        let host = ScriptedStreamHost { endpoint in
+            let unregistered = NWEndpoint.service(name:"not-registered-"+UUID().uuidString,type:"_duostream._tcp",domain:"local.",interface:nil)
+            let direct = TrustedSessionRouting.initialEndpoint(phoneInitiated:true,verifiedEndpoint:endpoint,discoveryEndpoint:unregistered)
+            XCTAssertEqual(direct,endpoint,"Do not replace an authenticated reachable address with unregistered Bonjour")
+            let c = NWConnection(to: direct, using: PairedTransport.parameters(key: key, identity: TrustedConnections.identity("mac", "phone")))
             sender = c
             c.stateUpdateHandler = { if case .ready = $0 { Task { @MainActor in read(c) } } }
             c.start(queue: .main)
-            return nil
+        }
+        mac.serve(name: "QA Mac",retryableRejection:{$0 == TrustedConnections.receiverDiscoveryPending}) { peer, id, endpoint in
+            requests += 1
+            XCTAssertEqual(peer, "phone"); XCTAssertEqual(id, StreamReceiver.installID)
+            if case .hostPort(_,let port) = endpoint {requestedPorts.append(port)}
+            // Transient retry coverage (e.g. an older Mac's retryable refusal): the
+            // phone retries on the same paired listener/port. Test-injected only.
+            if requests < 3 {return TrustedConnections.receiverDiscoveryPending}
+            // Production decision, with NO reverse legacy `_opensidecar` record.
+            return PhoneConnectRouting.handle(host: host, peer: peer, receiverID: id, endpoint: endpoint)
         }
         // Real Bonjour discovery of the persistent trusted service, with no
         // first-pairing advertiser/window and no Mac-side Connect interaction.
@@ -279,7 +396,14 @@ final class TrustedConnectionTests: XCTestCase {
             try await Task.sleep(nanoseconds:20_000_000)
         }
         XCTAssertTrue(receiver.gestureStatus?.hasPrefix("Shortcut sent") == true)
-        XCTAssertEqual(requests, 1, "Repeated taps during connection must not create duplicate requests")
+        XCTAssertEqual(requests, 3, "Two explicit transient rejections, then one accepted session; repeated taps add no requests")
+        XCTAssertEqual(host.starts.count, 1)
+        XCTAssertEqual(host.starts.first?.viaLegacy, false, "authenticated endpoint, no reverse Bonjour")
+        XCTAssertEqual(host.starts.first?.peer, "phone")
+        XCTAssertEqual(host.starts.first?.receiverID, StreamReceiver.installID)
+        XCTAssertEqual(host.bindings[StreamReceiver.installID], "phone")
+        XCTAssertEqual(host.logs, ["trusted request: route connect(authenticated-endpoint)"])
+        XCTAssertEqual(Set(requestedPorts).count,1,"Retries preserve one paired listener/port, avoiding route/session churn")
         receiver.sendKeyboard(.enter)
         await fulfillment(of:[rejection],timeout:5)
         XCTAssertFalse(receiver.keyboardPresentation.visible)

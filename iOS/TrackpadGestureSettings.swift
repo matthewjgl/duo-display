@@ -8,6 +8,13 @@ import UIKit
     private static var medium = UIImpactFeedbackGenerator(style:.medium)
     private static var strong = UIImpactFeedbackGenerator(style:.heavy)
     private static var hold = UIImpactFeedbackGenerator(style:.rigid)
+    private static var keyTick = UIImpactFeedbackGenerator(style:.light)
+    /// Desk keyboard key/modifier feedback: follows the same Input haptics
+    /// preference (read per press, so Settings changes apply immediately).
+    static func key(_ level:PhoneHapticLevel = PhoneHapticLevel.load()) {
+        guard let intensity = PhoneHapticPolicy.keyIntensity(level),UIApplication.shared.applicationState == .active else { return }
+        keyTick.impactOccurred(intensity:intensity)
+    }
     static func emit(_ feedback:PhoneInputFeedback) {
         let level = PhoneHapticLevel.load();guard let intensity = PhoneHapticPolicy.intensity(level),UIApplication.shared.applicationState == .active else { return }
         if feedback == .hold { // Distinct confirmation only when a hold engages.

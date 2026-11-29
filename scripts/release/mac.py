@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -196,7 +197,25 @@ def check_increasing_build(build):
         raise RuntimeError(f'Build must increase beyond {previous["build"]}, including across marketing versions.')
 
 
+def remote_relay_url(value):
+    """Validate the public endpoint supplied by the release operator."""
+    try:
+        url = urlsplit(value)
+        host = url.hostname or ''
+        valid_host = re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?', host)
+        if (url.scheme == 'wss' and url.path == '/v1/relay' and valid_host
+                and not host.endswith(('.localhost', '.local')) and len(host) <= 253
+                and url.netloc.lower() in (host, f'{host}:443')
+                and not url.query and not url.fragment and value == url.geturl()):
+            return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('Use wss://<public hostname>/v1/relay on HTTPS port 443')
+
+
 def prepare(args):
+    if not args.remote_relay:
+        print('No default relay configured. A fresh Mac install will need a relay address for Away from Home.', file=sys.stderr)
     check_increasing_build(args.build)
     out = ROOT / 'build/releases' / f'{args.version}-{args.build}'
     if out.exists():
@@ -205,7 +224,7 @@ def prepare(args):
     source = out / 'source'
     source.mkdir()
     # Include only explicit app/build sources; exclude working notes, .env, websites and artifacts.
-    paths = ['Mac', 'MacReceiver', 'Shared', 'iOS', 'MacTests', 'project.yml', 'LICENSE']
+    paths = ['Mac', 'MacReceiver', 'Shared', 'iOS', 'iOSWidget', 'MacTests', 'project.yml', 'LICENSE']
     hashes = {}
     for name in paths:
         p = ROOT / name
@@ -224,6 +243,8 @@ def prepare(args):
     snapshot = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
     metadata = {'version': args.version, 'build': args.build, 'team': TEAM, 'brand': 'SideExtend',
                 'repository': REPO, 'source_snapshot': snapshot, 'state': 'preparing', 'assets': {}}
+    if args.remote_relay:
+        metadata['remote_relay'] = args.remote_relay
     save(out / 'release.json', metadata)
     env = os.environ.copy()
     env['DEVELOPMENT_TEAM'] = TEAM
@@ -231,19 +252,22 @@ def prepare(args):
     derived = out / 'DerivedData'
     for scheme, product, bundle, feed, minimum in products_for(metadata):
         archive = out / f'{scheme}.xcarchive'
+        relay_setting = [f'SIDEEXTEND_REMOTE_RELAY={args.remote_relay or ""}'] if scheme == 'OpenSidecarMac' else []
         run('xcodebuild', '-project', str(source / 'OpenSidecar.xcodeproj'), '-scheme', scheme,
             '-configuration', 'Release', '-destination', 'generic/platform=macOS',
             '-derivedDataPath', str(derived), '-archivePath', str(archive),
             f'MARKETING_VERSION={args.version}', f'CURRENT_PROJECT_VERSION={args.build}',
             f'DEVELOPMENT_TEAM={TEAM}', 'CODE_SIGN_STYLE=Manual', f'CODE_SIGN_IDENTITY={IDENTITY}',
             'ARCHS=arm64 x86_64', 'ONLY_ACTIVE_ARCH=NO', 'OTHER_CODE_SIGN_FLAGS=--timestamp',
-            'archive', log=out / f'{scheme}-archive.log')
+            *relay_setting, 'archive', log=out / f'{scheme}-archive.log')
         app = archive / 'Products/Applications' / f'{product}.app'
         info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
         assert info['CFBundleIdentifier'] == bundle
         assert info['CFBundleVersion'] == args.build
         assert info['CFBundleShortVersionString'] == args.version
         assert info['SUFeedURL'] == f'https://github.com/{REPO}/releases/latest/download/{feed}'
+        if scheme == 'OpenSidecarMac' and info.get('SideExtendRemoteRelay', '') != (args.remote_relay or ''):
+            raise RuntimeError('The archived Mac sender relay differs from the release configuration')
         public_key = run(str(tools(derived) / 'generate_keys'), '--account', ACCOUNT, '-p')
         assert info['SUPublicEDKey'] == public_key
         run('codesign', '--verify', '--deep', '--strict', str(app))
@@ -420,6 +444,7 @@ def main():
     p.add_argument('--version', required=True)
     p.add_argument('--build', required=True)
     p.add_argument('--profile', default='DuoDisplay')
+    p.add_argument('--remote-relay', type=remote_relay_url, help='Approved HTTPS relay URL to bundle in the Mac sender')
     p.add_argument('--build-only', action='store_true', help='Freeze and sign archives while notarization credentials are pending')
     p.set_defaults(func=prepare)
     p = commands.add_parser('notarize')

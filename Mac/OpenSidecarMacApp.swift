@@ -33,8 +33,9 @@ struct DuoDisplayMacApp: App {
             // Optional compact "18 ms" next to the icon (Settings: "Show
             // latency next to the menu bar icon"). Off by default.
             HStack(spacing: 4) {
-                Image(systemName: controller.running
-                      ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle")
+                // The SideExtend mark, a template image macOS tints for the menu bar.
+                Image(controller.running ? "MenuBarIconStreaming" : "MenuBarIcon")
+                    .accessibilityLabel(controller.running ? "SideExtend, streaming" : "SideExtend")
                 if controller.showLatencyInMenuBar, !controller.menuBarCompact.isEmpty {
                     Text(controller.menuBarCompact).monospacedDigit()
                 }
@@ -59,7 +60,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainWindow.updater = updater
         let presentation = SenderController.shared.presentation
         NSApp.setActivationPolicy(presentation == .dock ? .regular : .accessory)
-        if presentation != .menuBar {
+        let defaults = UserDefaults.standard
+        let firstSetupKey = "duo.hasShownInitialSetup"
+        let firstSetup = !defaults.bool(forKey: firstSetupKey)
+        if firstSetup { defaults.set(true, forKey: firstSetupKey) }
+        if firstSetup && (!CGPreflightScreenCaptureAccess() || !InputInjector.hasInputControlPermission) {
+            MainWindow.show(initialPage: .permissions)
+        } else if presentation != .menuBar {
             MainWindow.show()
         }
     }
@@ -81,7 +88,7 @@ enum MainWindow {
     // app's single Sparkle updater.
     static var updater: SPUStandardUpdaterController?
 
-    static func show() {
+    static func show(initialPage: DuoMacPage = .devices) {
         if window == nil {
             let w = NSWindow(
                 contentRect: NSRect(origin: .zero, size: ContentView.size),
@@ -90,7 +97,7 @@ enum MainWindow {
             w.title = "SideExtend"
             w.contentView = NSHostingView(
                 rootView: ContentView(controller: SenderController.shared,
-                                      updater: updater))
+                                      updater: updater, initialPage: initialPage))
             w.isReleasedWhenClosed = false
             w.center()
             window = w
@@ -103,6 +110,9 @@ enum MainWindow {
 enum ConnectionTarget: Hashable {
     case usb(udid: String?)           // wired via built-in usbmuxd; nil = first device
     case wifi(NWBrowser.Result)       // discovered via Bonjour
+    /// Phone-initiated paired Wi-Fi with no legacy Bonjour record: dialed at
+    /// the authenticated request's endpoint over the paired TLS stream.
+    case pairedWiFi(PairedWiFiRoute)
 
     /// Stable identity for sessions and persistence — survives Bonjour
     /// re-discovery (fresh NWBrowser.Result) and USB replugs (new DeviceID).
@@ -112,6 +122,7 @@ enum ConnectionTarget: Hashable {
         case .wifi(let result):
             if case .service(let name, _, _, _) = result.endpoint { return "wifi:\(name)" }
             return "wifi:unknown"
+        case .pairedWiFi(let route): return route.sessionID
         }
     }
 }
@@ -281,6 +292,7 @@ final class SenderController: ObservableObject {
     // them alike.
     @Published var usbDevices: [UsbmuxDevice] = []
     private var usbmuxDevices: [UsbmuxDevice] = []
+    private var cableStatusPolls: [Int: Task<Void, Never>] = [:]
     private var accessoryDevices: [UsbmuxDevice] = []
     // `-host x.x.x.x` / `-port n` bypass usbmuxd with a manual TCP endpoint
     // (debugging escape hatch, e.g. an iproxy or SSH tunnel).
@@ -430,37 +442,34 @@ final class SenderController: ObservableObject {
 
     init() {
         liveTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshMenuBarReadout() }
+            Task { @MainActor in
+                self?.refreshMenuBarReadout()
+                self?.pollCableRemoteControl()
+            }
         }
         startBrowsing()
         PairingDiscovery.shared.onApprovalNeeded = { MainWindow.show() }
+        RemoteAccessHost.shared.onApprovalNeeded = { MainWindow.show() }
+        RemoteAccessHost.shared.refresh()
         PairingDiscovery.shared.advertise(name: Host.current().localizedName ?? "Mac", persistent: true)
+        TrustedConnections.shared.remoteHandler = { peer, request in
+            RemoteAccessHost.shared.requestFromTrustedLAN(peer, request: request)
+        }
+        TrustedConnections.shared.widgetSnapshotHandler = { peer in
+            await RemoteAccessHost.shared.captureWidgetSnapshot(for: peer)
+        }
         TrustedConnections.shared.serve(name: Host.current().localizedName ?? "Mac", availability: { [weak self] in
             guard let self, !self.trustedSessionUnavailable else { return "Mac session unavailable. Wake and unlock the Mac before connecting." }
             guard CGPreflightScreenCaptureAccess() else { return "On the Mac, enable Screen Recording for SideExtend, then reopen it." }
             guard InputInjector.hasInputControlPermission else { return "On the Mac, enable input control for SideExtend, then reopen it." }
             return nil
-        }) { [weak self] peer, receiverID, endpoint in
+        }, retryableRejection: { $0 == TrustedConnections.receiverDiscoveryPending }) { [weak self] peer, receiverID, endpoint in
             guard let self else { return "Mac unavailable." }
-            guard CGPreflightScreenCaptureAccess() else { return "On the Mac, enable SideExtend in Privacy & Security → Screen Recording, then reopen it." }
-            guard InputInjector.hasInputControlPermission else { return "On the Mac, enable SideExtend input control in Privacy & Security, then reopen it." }
-            guard let result = self.discovered.first(where: { self.txtID(of: $0) == receiverID }) else { return "Phone discovery is still pending. Keep both apps open and retry." }
-            var bindings = UserDefaults.standard.dictionary(forKey: "duo.receiverPairBindings.v1") as? [String: String] ?? [:]
-            if let existing = bindings[receiverID], existing != peer { return "This receiver identity belongs to another pairing. Pair again explicitly." }
-            bindings[receiverID] = peer
-            UserDefaults.standard.set(bindings, forKey: "duo.receiverPairBindings.v1")
-            if let session = self.activeSession(coveringWiFi: result), !session.failed {
-                if session.onUSB { return "This device is streaming over USB. Unplug before requesting Wi-Fi." }
-                if TrustedSessionRouting.canReuse(peer: peer, existingPeer: session.pairedPeerID,
-                    pending: session.transportPending, existingEndpoint: self.pairedRoutes[receiverID]?.endpoint,
-                    requestedEndpoint: endpoint) { return nil }
-                self.end(session)
-            }
-            self.connect(to: .wifi(result), userInitiated: true, paired: (peer, endpoint), phoneInitiated: true)
-            return nil
+            return self.handlePhoneConnectRequest(peer: peer, receiverID: receiverID, endpoint: endpoint)
         }
         TrustedConnections.shared.onRevoked = { [weak self] peer in
             guard let self else { return }
+            RemoteAccessHost.shared.refresh()
             // Keep USB (OS-trusted cable) intact. Existing Wi-Fi sessions lose access.
             for session in self.sessions where !session.onUSB && session.pairedPeerID == peer {
                 self.end(session)
@@ -468,22 +477,40 @@ final class SenderController: ObservableObject {
         }
         TrustedConnections.shared.onDisabled = { [weak self] in
             guard let self else { return }
+            RemoteAccessHost.shared.endTrustedLANSession()
             for session in self.sessions where session.phoneInitiated && !session.onUSB { self.end(session) }
         }
+        TrustedConnections.shared.onNetworkPathChanged = { RemoteAccessHost.shared.recoverRelayReachability() }
         let workspace = NSWorkspace.shared.notificationCenter
         trustedLifecycleObservers.append(workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in TrustedConnections.shared.suspendForSleep() }
         })
         for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             trustedLifecycleObservers.append(workspace.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.trustedSessionUnavailable = false; self?.browser?.recover(); PairingDiscovery.shared.recover(); TrustedConnections.shared.resumeAfterWake() }
+                Task { @MainActor in
+                    self?.trustedSessionUnavailable = false
+                    self?.browser?.recover()
+                    PairingDiscovery.shared.recover()
+                    TrustedConnections.shared.resumeAfterWake()
+                    if event == NSWorkspace.didWakeNotification { RemoteAccessHost.shared.recoverRelayReachability() }
+                    else { RemoteAccessHost.shared.refresh() }
+                }
             })
         }
         trustedLifecycleObservers.append(workspace.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.trustedSessionUnavailable = true; TrustedConnections.shared.recoverAfterEnvironmentChange() }
+            Task { @MainActor in
+                self?.trustedSessionUnavailable = true
+                TrustedConnections.shared.recoverAfterEnvironmentChange()
+                RemoteAccessHost.shared.refresh()
+            }
         })
         trustedLifecycleObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.browser?.recover(); PairingDiscovery.shared.recover(); TrustedConnections.shared.recoverAfterEnvironmentChange() }
+            Task { @MainActor in
+                self?.browser?.recover()
+                PairingDiscovery.shared.recover()
+                TrustedConnections.shared.recoverAfterEnvironmentChange()
+                RemoteAccessHost.shared.refresh()
+            }
         })
         usbWatcher = UsbmuxDeviceWatcher { [weak self] devices in
             self?.usbmuxDevices = devices
@@ -497,6 +524,58 @@ final class SenderController: ObservableObject {
             try? await Task.sleep(for: .seconds(2))
             self.wifiAutoConnectArmed = true
             self.autoConnect()
+        }
+    }
+
+    /// An authenticated phone asked this Mac to start streaming to it. The
+    /// TLS-PSK channel and HMAC challenge already proved `peer`; `endpoint` is
+    /// the request's own socket host plus the phone's paired-stream port. A
+    /// legacy `_opensidecar` Bonjour record is optional metadata: when it is
+    /// missing the session dials the authenticated endpoint directly, and the
+    /// sender still requires the paired TLS key and a hello with `receiverID`.
+    private func handlePhoneConnectRequest(peer: String, receiverID: String, endpoint: NWEndpoint) -> String? {
+        PhoneConnectRouting.handle(host: self, peer: peer, receiverID: receiverID, endpoint: endpoint)
+    }
+
+    private func legacyResult(receiverID: String) -> NWBrowser.Result? {
+        discovered.first(where: { txtID(of: $0) == receiverID })
+    }
+
+    private func recordReceiverBinding(_ receiverID: String, peer: String) {
+        var bindings = UserDefaults.standard.dictionary(forKey: "duo.receiverPairBindings.v1") as? [String: String] ?? [:]
+        guard bindings[receiverID] != peer else { return }
+        bindings[receiverID] = peer
+        UserDefaults.standard.set(bindings, forKey: "duo.receiverPairBindings.v1")
+    }
+
+    /// The Mac's own last Bonjour session identity for a receiver whose hello
+    /// proved its install ID — reused so a direct paired session keeps the same
+    /// virtual display serial. Written only from verified hellos, never from requests.
+    private static let sessionAliasKey = "duo.receiverSessionAliases.v1"
+    private static func rememberedSessionAlias(for receiverID: String) -> String? {
+        guard let alias = (UserDefaults.standard.dictionary(forKey: sessionAliasKey) as? [String: String])?[receiverID],
+              alias.hasPrefix("wifi:"), !alias.hasPrefix(PairedWiFiRoute.sessionPrefix), alias.count <= 300 else { return nil }
+        return alias
+    }
+    private static func rememberSessionAlias(_ alias: String, for receiverID: String) {
+        guard alias.hasPrefix("wifi:"), alias != "wifi:unknown", !alias.hasPrefix(PairedWiFiRoute.sessionPrefix),
+              DeviceIdentity.valid(receiverID) != nil else { return }
+        var aliases = UserDefaults.standard.dictionary(forKey: sessionAliasKey) as? [String: String] ?? [:]
+        guard aliases[receiverID] != alias else { return }
+        aliases[receiverID] = alias
+        if aliases.count > 64 { aliases = aliases.filter { $0.key == receiverID } }   // bounded
+        UserDefaults.standard.set(aliases, forKey: sessionAliasKey)
+    }
+
+    /// Any live/pending session already serving this receiver install ID,
+    /// whatever its transport or how it was started.
+    private func activeSession(coveringReceiver receiverID: String) -> DeviceSession? {
+        sessions.first { s in
+            guard !s.failed else { return false }
+            if DeviceIdentity.matches(s.deviceID, receiverID) { return true }
+            if case .pairedWiFi(let route) = s.target { return route.receiverID == receiverID }
+            if case .wifi(let result) = s.target { return txtID(of: result) == receiverID }
+            return false
         }
     }
 
@@ -572,8 +651,11 @@ final class SenderController: ObservableObject {
     private func activeSession(coveringUSB device: UsbmuxDevice) -> DeviceSession? {
         if let direct = session(for: "usb:\(device.udid)"), !direct.failed { return direct }
         return sessions.first { s in
-            guard !s.failed, case .wifi(let result) = s.target else { return false }
-            return DeviceIdentity.matches(installIDByUDID[device.udid], s.deviceID)
+            guard !s.failed else { return false }
+            switch s.target {
+            case .wifi, .pairedWiFi: return DeviceIdentity.matches(installIDByUDID[device.udid], s.deviceID)
+            case .usb: return false
+            }
         }
     }
 
@@ -584,6 +666,12 @@ final class SenderController: ObservableObject {
            !direct.failed {
             return direct
         }
+        // A direct paired session (started without this record) for the same
+        // receiver install ID: the record appearing later must not create a twin.
+        if let id = txtID(of: result), let paired = sessions.first(where: { s in
+            guard !s.failed, case .pairedWiFi(let route) = s.target else { return false }
+            return route.receiverID == id || DeviceIdentity.matches(s.deviceID, id)
+        }) { return paired }
         return sessions.first { s in
             guard !s.failed, case .usb(let udid) = s.target else { return false }
             if let id = txtID(of: result), s.deviceID == id { return true }
@@ -609,6 +697,9 @@ final class SenderController: ObservableObject {
             connect(to: .usb(udid: nil))
         }
         for device in usbDevices {
+            let remote = RemoteAccessHost.shared
+            let peer = installIDByUDID[device.udid].flatMap(boundPeer)
+            guard !remote.ownsCable(device.udid), peer == nil || peer != remote.active?.peer else { continue }
             // Not even a cable upgrade: the dial would reopen the app.
             guard !receiverClosedOnCable.contains(device.udid) else { continue }
             if installIDByUDID[device.udid] == nil,
@@ -768,6 +859,16 @@ final class SenderController: ObservableObject {
         }
     }
 
+    private func pollCableRemoteControl() {
+        for device in usbmuxDevices.prefix(8) where cableStatusPolls[device.deviceID] == nil {
+            let id = device.deviceID
+            cableStatusPolls[id] = Task { [weak self] in
+                await RemoteAccessHost.shared.pollCable(device)
+                self?.cableStatusPolls.removeValue(forKey: id)
+            }
+        }
+    }
+
     /// How to dial a cabled device: usbmuxd, or accessory mode for Android.
     private func wiredTransport(udid: String?, port: UInt16) -> SenderTransport {
         if let serial = udid.flatMap(AOA.serial(fromUDID:)) {
@@ -807,12 +908,13 @@ final class SenderController: ObservableObject {
         let attached = Set(usbDevices.map(\.udid))
         for session in sessions where !session.failed {
             let service = authorizedWiFiService(for: session)
+            let direct = service == nil ? directPairedWiFiEndpoint(for: session) : nil
             switch TransportFailover.decide(autoConnectEnabled: autoConnectEnabled,
                                             sessionOnUSB: session.onUSB,
                                             sessionUDID: session.usbUDID,
                                             attachedUDIDs: session.usbUnavailable
                                                 ? attached.subtracting(session.usbUDID.map { [$0] } ?? []) : attached,
-                                            wifiServiceVisible: service != nil) {
+                                            wifiServiceVisible: service != nil || direct != nil) {
             case .none:
                 session.waitingForWiFiLogged = false
             case .waitForWiFi:
@@ -823,13 +925,21 @@ final class SenderController: ObservableObject {
                 }
                 session.guidance = .waitingForWiFi
             case .switchToWiFi:
-                guard let service, let peerID = DeviceIdentity.valid(session.deviceID) else { continue }
-                Log.info("cable detached for \(session.id) — failing over to WiFi")
-                session.waitingForWiFiLogged = false
-                session.beginTransportChange(TransportFailover.statusToWiFi)
-                session.onUSB = false
-                session.wifiServiceName = serviceName(of: service)
-                session.sender.switchTransport(to: .tcp(service.endpoint), expectedPeerID: peerID)
+                guard let peerID = DeviceIdentity.valid(session.deviceID) else { continue }
+                if let service {
+                    Log.info("cable detached for \(session.id) — failing over to WiFi")
+                    session.waitingForWiFiLogged = false
+                    session.beginTransportChange(TransportFailover.statusToWiFi)
+                    session.onUSB = false
+                    session.wifiServiceName = serviceName(of: service)
+                    session.sender.switchTransport(to: .tcp(service.endpoint), expectedPeerID: peerID)
+                } else if let direct {
+                    Log.info("cable detached for \(session.id) — failing over to its authenticated paired Wi-Fi route")
+                    session.waitingForWiFiLogged = false
+                    session.beginTransportChange(TransportFailover.statusToWiFi)
+                    session.onUSB = false
+                    session.sender.switchTransport(to: .tcp(direct), expectedPeerID: peerID)
+                }
             }
         }
     }
@@ -844,6 +954,9 @@ final class SenderController: ObservableObject {
     /// overlapping browse events at worst repeat an idempotent call.
     private func endSessionsWhoseServiceVanished() {
         for session in sessions where !session.onUSB {
+            // A direct paired session never relied on the legacy record; its
+            // TLS link liveness (pings, 5 s silence) decides instead.
+            if case .pairedWiFi = session.target { continue }
             guard wifiService(for: session) == nil else { continue }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak session] in
                 guard let self, let session,
@@ -865,6 +978,19 @@ final class SenderController: ObservableObject {
         }
     }
 
+    /// The last authenticated paired route for this session's proven receiver
+    /// (see PairedWiFiHandoff): used only when no legacy record is visible.
+    private func directPairedWiFiEndpoint(for session: DeviceSession) -> NWEndpoint? {
+        guard let receiverID = DeviceIdentity.valid(session.deviceID) else { return nil }
+        let route = pairedRoutes[receiverID]
+        let peer = session.pairedPeerID
+        return PairedWiFiHandoff.endpoint(.init(
+            sessionDeviceID: session.deviceID, sessionPeer: peer, wirelessAllowed: session.wirelessHandoffAllowed,
+            routeReceiverID: route == nil ? nil : receiverID, routePeer: route?.peer, routeEndpoint: route?.endpoint,
+            keyPresent: peer.map { (try? SecurePairingKeyStore.load(peerID: $0)) != nil } ?? false,
+            revoked: peer.map { TrustedPeerRegistry.isRevoked($0) } ?? true))
+    }
+
     private func authorizedWiFiService(for session: DeviceSession) -> NWBrowser.Result? {
         guard let index = AutomaticHandoff.wirelessIndex(
             expectedID: session.deviceID, advertisedIDs: discovered.map { txtID(of: $0) },
@@ -884,9 +1010,14 @@ final class SenderController: ObservableObject {
             return nil
         })
         for s in sessions {
-            guard case .wifi(let result) = s.target else { continue }
+            let claimed: String?
+            switch s.target {
+            case .wifi(let result): claimed = txtID(of: result)
+            case .pairedWiFi(let route): claimed = route.receiverID
+            case .usb: continue
+            }
             let duplicate = (s.deviceID.map { usbSessionIDs.contains($0) } ?? false)
-                || (txtID(of: result).map { usbSessionIDs.contains($0) } ?? false)
+                || (claimed.map { usbSessionIDs.contains($0) } ?? false)
 
             if duplicate {
                 Log.info("two sessions for one device — keeping the cable, dropping \(s.id)")
@@ -907,6 +1038,12 @@ final class SenderController: ObservableObject {
             return udid.flatMap(AOA.serial(fromUDID:)) == nil ? "iPhone / iPad" : "Android device"
         case .wifi(let result):
             return serviceName(of: result) ?? "WiFi device"
+        case .pairedWiFi(let route):
+            // Never a claimed Bonjour name: this Mac's own name record for the
+            // authenticated install ID, then the pairing's saved name.
+            let pairing = (UserDefaults.standard.dictionary(forKey: "duo.securePeerNames.v1") as? [String: String])?[route.peer]
+            return DeviceNaming.resolve(DeviceNameStore.load(DeviceNameKey.make(installID: route.receiverID, udid: nil)),
+                                        live: [pairing], kind: nil).name
         }
     }
 
@@ -917,7 +1054,7 @@ final class SenderController: ObservableObject {
     /// Derive a stable, per-device display serial from the session identity.
     /// FNV-1a over the id string; macOS keys saved display arrangement on
     /// vendor/product/serial, so each device keeps its screen position.
-    private static func displaySerial(for id: String) -> UInt32 {
+    static func displaySerial(for id: String) -> UInt32 {
         var hash: UInt32 = 2_166_136_261
         for byte in id.utf8 { hash = (hash ^ UInt32(byte)) &* 16_777_619 }
         return hash == 0 ? 1 : hash
@@ -936,6 +1073,14 @@ final class SenderController: ObservableObject {
                  awaitingWake: Bool = false,
                  paired: (peer: String, endpoint: NWEndpoint)? = nil, phoneInitiated: Bool = false) {
         let paired: (peer: String, endpoint: NWEndpoint)? = {
+            if case .pairedWiFi(let route) = target {
+                // Only ever the route's own Keychain-bound peer; a later redial
+                // (wake, restart) reuses the last authenticated endpoint.
+                guard paired == nil || paired?.peer == route.peer else { return nil }
+                if let paired { pairedRoutes[route.receiverID] = paired; return paired }
+                if let known = pairedRoutes[route.receiverID], known.peer == route.peer { return known }
+                return (route.peer, PairedTransport.endpoint(mac: PairingApprovalCoordinator.localID, phone: route.peer))
+            }
             if let paired {
                 if case .wifi(let result) = target, let receiverID = txtID(of: result) { pairedRoutes[receiverID] = paired }
                 return paired
@@ -954,6 +1099,19 @@ final class SenderController: ObservableObject {
                 finding: "This device needs secure pairing before Wi-Fi streaming.",
                 action: "On the phone, choose this Mac, compare the code on both screens and approve. Then use Connect on either device. Update SideExtend on both devices if pairing asks you to update.")
             return
+        }
+        if case .pairedWiFi(let route) = target {
+            // No plaintext or unpaired fallback exists for this target: it needs
+            // the same peer's current Keychain key (revocation/forget ends it).
+            guard let paired, paired.peer == route.peer,
+                  (try? SecurePairingKeyStore.load(peerID: route.peer)) != nil,
+                  !TrustedPeerRegistry.isRevoked(route.peer) else {
+                Log.info("paired Wi-Fi: no current pairing key for this receiver — not connecting")
+                lastConnectionGuidance = ConnectionGuidance(
+                    finding: "This device is no longer paired with this Mac.",
+                    action: "On the phone, choose this Mac, compare the code on both screens and approve. Then use Connect.")
+                return
+            }
         }
         let id = target.sessionID
         if userInitiated, case .usb(let udid?) = target,
@@ -983,6 +1141,8 @@ final class SenderController: ObservableObject {
                 .flatMap { activeSession(coveringUSB: $0) }
         case .wifi(let result):
             covering = activeSession(coveringWiFi: result)
+        case .pairedWiFi(let route):
+            covering = activeSession(coveringReceiver: route.receiverID)
         default:
             covering = nil
         }
@@ -1000,6 +1160,8 @@ final class SenderController: ObservableObject {
         case .wifi(let result):
             wifiRemembered.insert(id)
             if userInitiated, let name = serviceName(of: result) { cableOptOut.remove(name) }
+        case .pairedWiFi:
+            break   // phone-initiated only; Mac auto-connect never dials it
         }
 
         let transport: SenderTransport
@@ -1015,28 +1177,36 @@ final class SenderController: ObservableObject {
             }
         case .wifi(let result):
             transport = .tcp(paired?.endpoint ?? result.endpoint)
+        case .pairedWiFi:
+            guard let paired else { return }
+            transport = .tcp(paired.endpoint)
         }
 
         let name = label(for: target)
         let expectedID: String?
         switch target {
-        case .usb(let udid): expectedID = userInitiated ? nil : udid.flatMap { installIDByUDID[$0] }
+        case .usb(let udid): expectedID = userInitiated && !phoneInitiated ? nil : udid.flatMap { installIDByUDID[$0] }
         case .wifi(let result): expectedID = txtID(of: result)
+        case .pairedWiFi(let route): expectedID = route.receiverID   // hello must prove it
         }
         let knownID: String?
         switch target {
         case .usb(let udid): knownID = udid.flatMap { installIDByUDID[$0] }
         case .wifi(let result): knownID = txtID(of: result)
+        case .pairedWiFi(let route): knownID = route.receiverID
         }
         let usbUDID: String? = if case .usb(let udid) = target { udid } else { nil }
         let selectedQuality = DeviceSetupStore.quality(expectedID, fallback: quality)
-        let sender = MacSender(transport: transport, name: name, mode: mode,
+        let sender = MacSender(transport: transport, name: name, mode: phoneInitiated ? .extend : mode,
                                quality: selectedQuality, displaySerial: Self.displaySerial(for: id),
                                identityOffset: identityOffset(for: id),
                                awaitingWake: awaitingWake, expectedPeerID: expectedID)
         if let paired {
             sender.requiredPairedPeer = (paired.peer, TrustedConnections.identity(PairingApprovalCoordinator.localID, paired.peer))
-            sender.pairedWiFiEndpoint = PairedTransport.endpoint(mac: PairingApprovalCoordinator.localID, phone: paired.peer)
+            let discovered = PairedTransport.endpoint(mac: PairingApprovalCoordinator.localID, phone: paired.peer)
+            sender.pairedWiFiEndpoint = TrustedSessionRouting.initialEndpoint(phoneInitiated:phoneInitiated,
+                verifiedEndpoint:paired.endpoint,discoveryEndpoint:discovered)
+            sender.pairedWiFiFallbackEndpoint = phoneInitiated ? discovered : nil
         }
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         session.phoneInitiated = phoneInitiated
@@ -1074,8 +1244,18 @@ final class SenderController: ObservableObject {
             session.deviceID = info.id
             session.deviceKind = info.device
             self.recordNames(fromHello: info, session: session)
-            if firstHello, userInitiated, case .wifi = target {
-                DeviceSetupStore.update(info.id) { $0.wirelessAllowed = true; $0.reconnectAtLaunch = true }
+            if firstHello, userInitiated {
+                switch target {
+                case .wifi, .pairedWiFi:   // same consent as a phone-initiated legacy-record session
+                    DeviceSetupStore.update(info.id) { $0.wirelessAllowed = true; $0.reconnectAtLaunch = true }
+                case .usb: break
+                }
+            }
+            // A legacy-record session whose hello proved its install ID: keep its
+            // identity for later direct paired sessions (same display serial).
+            if firstHello, case .wifi(let result) = target, let proven = DeviceIdentity.valid(info.id),
+               txtID(of: result) == proven, session.pairedPeerID != nil {
+                Self.rememberSessionAlias(target.sessionID, for: proven)
             }
             session.helloArrived(info)
             let power = (info.power ?? []).compactMap(PowerAction.init(rawValue:))
@@ -1133,12 +1313,12 @@ final class SenderController: ObservableObject {
         sender.onTransportUnavailable = { [weak self, weak session] in
             guard let self, let session,
                   self.sessions.contains(where: { $0 === session }), session.onUSB,
-                  let service = self.authorizedWiFiService(for: session),
+                  let endpoint = self.authorizedWiFiService(for: session)?.endpoint ?? self.directPairedWiFiEndpoint(for: session),
                   let peerID = DeviceIdentity.valid(session.deviceID) else { return }
             session.usbUpgradeSuppressed = true
             session.onUSB = false
             session.beginTransportChange("USB did not respond — returning to approved Wi-Fi…")
-            session.sender.switchTransport(to: .tcp(service.endpoint), expectedPeerID: peerID)
+            session.sender.switchTransport(to: .tcp(endpoint), expectedPeerID: peerID)
         }
         sender.onPeerSleeping = { [weak self, weak session] in
             // The device locked. Unlike a plain disconnect this is a
@@ -1214,6 +1394,8 @@ final class SenderController: ObservableObject {
             if let name = session.wifiServiceName, everOnCable.contains(name) {
                 cableOptOut.insert(name)
             }
+        case .pairedWiFi:
+            wifiRemembered.remove(session.id)   // phone-initiated only; nothing else to opt out
         }
         // A migrated session is also reachable the other way — opt that side
         // out too, or auto-connect resurrects the device moments later.
@@ -1585,21 +1767,29 @@ final class PermissionMonitor: ObservableObject {
 
 struct ContentView: View {
     @ObservedObject var controller: SenderController
+    @AppStorage(PhoneClipboardItem.macEnabledKey) private var clipboardSharing = false
     @ObservedObject private var pairingDiscovery = PairingDiscovery.shared
     @ObservedObject private var trustedConnections = TrustedConnections.shared
     @StateObject private var permissions = PermissionMonitor()
+    @StateObject private var localNetwork = LocalNetworkPermissionMonitor()
     // Retained for the future signed SideExtend update integration.
     let updater: SPUStandardUpdaterController?
 
     static let size = CGSize(width: 820, height: 640)
-    @State private var page: DuoMacPage = .devices
+    @State private var page: DuoMacPage
+
+    init(controller: SenderController, updater: SPUStandardUpdaterController?, initialPage: DuoMacPage = .devices) {
+        self.controller = controller
+        self.updater = updater
+        _page = State(initialValue: initialPage)
+    }
 
     private var missingPermissions: Int {
         (permissions.screenRecording ? 0 : 1) + (permissions.inputControl ? 0 : 1)
     }
 
     var body: some View {
-        content.modifier(PairingApprovalPresenter())
+        content.modifier(PairingApprovalPresenter()).macSurface()
     }
 
     private var content: some View {
@@ -1616,11 +1806,11 @@ struct ContentView: View {
                     if page == .devices {
                         if pairingDiscovery.isAdvertising {
                             Label("Ready to pair", systemImage: "checkmark.shield")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .macChip()
                         } else {
                             Button("Pair device") {
                                 PairingDiscovery.shared.advertise(name: Host.current().localizedName ?? "Mac", persistent: true)
-                            }.buttonStyle(.borderedProminent)
+                            }.buttonStyle(.macPrimary)
                         }
                         Button(action: arrangeDisplays) {
                             Label("Arrange Displays…", systemImage: "rectangle.3.group")
@@ -1631,9 +1821,12 @@ struct ContentView: View {
                 .padding(.horizontal, 28).padding(.top, 26).padding(.bottom, 20)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
+                        PrivacyScreenBanner()
                         switch page {
                         case .devices: devicesPage
                         case .picture: picturePage
+                        case .remote:
+                            RemoteControlPage(needsPermissions: missingPermissions > 0, openPermissions: { page = .permissions })
                         case .app: appPage
                         case .permissions: permissionsPage
                         }
@@ -1644,7 +1837,7 @@ struct ContentView: View {
                 Divider()
                 HStack(spacing: 12) {
                     DuoMacStatusPill(title: controller.running ? "Connected" : "Ready to connect",
-                                     color: controller.running ? .green : .secondary)
+                                     color: controller.running ? MacTheme.green : MacTheme.idleIcon)
                     Spacer()
                     if let updater { CheckForUpdatesView(updater: updater) }
                     else { Link("Updates", destination: URL(string: "https://myduodisplay.com/download")!) }
@@ -1654,27 +1847,23 @@ struct ContentView: View {
                 .padding(.horizontal, 24).padding(.vertical, 12)
             }
             .frame(maxWidth: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(width: Self.size.width, height: Self.size.height)
         .toggleStyle(.switch)
-        .accentColor(DuoMacTheme.accent)
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 28) {
-            HStack(spacing: 8) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 32, height: 32)
-                Text("SideExtend").font(.system(size: 15, weight: .semibold))
-            }
-            .padding(.horizontal, 8).padding(.top, 10)
+            MacWordmark()
+                .padding(.horizontal, 8).padding(.top, 10)
             VStack(alignment: .leading, spacing: 8) {
-                Text("Workspace").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Workspace").macSectionTitle()
                     .padding(.horizontal, 10)
                 ForEach(DuoMacPage.allCases) { item in
                     Button { page = item } label: {
                         HStack(spacing: 10) {
                             Image(systemName: item.symbol).frame(width: 18)
+                                .foregroundColor(page == item ? MacTheme.accent : nil)
                             Text(item.rawValue)
                             Spacer(minLength: 0)
                             if item == .permissions && missingPermissions > 0 {
@@ -1683,32 +1872,30 @@ struct ContentView: View {
                                     .background(Capsule().fill(Color.orange.opacity(0.16)))
                             }
                         }
-                        .font(.system(size: 13, weight: page == item ? .semibold : .regular))
-                        .padding(.horizontal, 10).padding(.vertical, 9)
-                        .foregroundStyle(page == item ? DuoMacTheme.accent : Color.primary)
-                        .background(RoundedRectangle(cornerRadius: 8)
-                            .fill(page == item ? DuoMacTheme.accent.opacity(0.12) : Color.clear))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MacSidebarItemStyle(selected: page == item))
                     .accessibilityAddTraits(page == item ? .isSelected : [])
                 }
             }
             Spacer()
             Button { page = .permissions } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(missingPermissions == 0 ? "Setup complete" : "Finish setup",
-                          systemImage: missingPermissions == 0 ? "checkmark.shield" : "lock.shield")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(missingPermissions == 0 ? Color.secondary : Color.orange)
-                    Text(missingPermissions == 0 ? "Ready for your devices" : "\(missingPermissions) permission\(missingPermissions == 1 ? "" : "s") needed")
-                        .font(.caption2).foregroundStyle(.secondary)
+                MacRow(chevron: true) {
+                    MacIconWell(symbol: missingPermissions == 0 ? "checkmark.shield" : "lock.shield",
+                                tint: missingPermissions == 0 ? MacTheme.green : .orange)
+                } content: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(missingPermissions == 0 ? "Permissions ready" : "Finish setup")
+                            .font(.caption.weight(.semibold))
+                        Text(missingPermissions == 0 ? "Ready for your devices" : "\(missingPermissions) permission\(missingPermissions == 1 ? "" : "s") needed")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                .padding(10).macCard()
             }
             .buttonStyle(.plain)
         }
         .padding(14).frame(width: 194).frame(maxHeight: .infinity)
-        .background(.regularMaterial)
     }
 
     private func arrangeDisplays() {
@@ -1725,7 +1912,7 @@ struct ContentView: View {
                 Button("Open Local Network settings") { PermissionMonitor.openPrivacyPane("Privacy_LocalNetwork") }
             }
         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.accentColor.opacity(0.06)))
+            .macCard()
     }
 
     private var devicesPage: some View {
@@ -1738,7 +1925,7 @@ struct ContentView: View {
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
                 Label("USB & Wi-Fi", systemImage: "antenna.radiowaves.left.and.right")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .macChip()
             }
             if let guidance = controller.discoveryGuidance ?? controller.lastConnectionGuidance {
                 connectionGuidance(guidance)
@@ -1747,13 +1934,13 @@ struct ContentView: View {
 
                 VStack(spacing: 12) {
                     Image(systemName: "iphone.radiowaves.left.and.right")
-                        .font(.system(size: 28, weight: .light)).foregroundStyle(DuoMacTheme.accent)
+                        .font(.system(size: 28, weight: .light)).foregroundStyle(MacTheme.accent)
                     Text("Bring your next screen online").font(.headline)
                     Text("Open SideExtend on your iPhone, iPad or Mac.\nConnect a USB cable or join the same Wi-Fi network.")
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
                 .padding(28).frame(maxWidth: .infinity)
-                .background(RoundedRectangle(cornerRadius: 14).fill(Color(nsColor: .textBackgroundColor)))
+                .macCard()
             }
             ForEach(controller.deviceEntries) { entry in
                 deviceCard(entry)
@@ -1801,12 +1988,10 @@ struct ContentView: View {
             if let session = controller.session(for: entry) {
                 SessionRow(entry: entry, session: session, controller: controller)
             } else {
-                HStack(spacing: 14) {
-                    Image(systemName: DeviceGlyph.symbol(kind: entry.kind)).font(.title2)
-                        .foregroundStyle(entry.remembered ? Color.secondary : DuoMacTheme.accent)
-                        .frame(width: 40, height: 44)
-                        .background(RoundedRectangle(cornerRadius: 10)
-                            .fill((entry.remembered ? Color.secondary : DuoMacTheme.accent).opacity(0.08)))
+                MacRow {
+                    MacIconWell(symbol: DeviceGlyph.symbol(kind: entry.kind),
+                                tint: entry.remembered ? MacTheme.idleIcon : MacTheme.accent)
+                } content: {
                     VStack(alignment: .leading, spacing: 5) {
                         DeviceTitle(entry: entry).font(.headline)
                         if entry.remembered {
@@ -1818,7 +2003,7 @@ struct ContentView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    Spacer(minLength: 8)
+                } trailing: {
                     RenameButton(entry: entry, controller: controller)
                     if entry.remembered {
                         Menu {
@@ -1831,14 +2016,13 @@ struct ContentView: View {
                     }
                     if let target = entry.preferredTarget {
                         Button("Connect") { controller.connect(to: target, userInitiated: true) }
-                            .buttonStyle(.borderedProminent).controlSize(.large)
+                            .buttonStyle(.macPrimary).controlSize(.large)
                     }
                 }
             }
         }
         .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Color(nsColor: .textBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.primary.opacity(0.06)))
+        .macCard()
     }
 
     private var picturePage: some View {
@@ -1885,6 +2069,9 @@ struct ContentView: View {
     private var appPage: some View {
         VStack(alignment: .leading, spacing: 20) {
         DuoMacCard("Trusted phones", symbol: "lock.shield") {
+            Toggle("Share clipboard with paired phones", isOn: $clipboardSharing)
+            Text("When sharing is also on in the phone’s Advanced settings, SideExtend can share newly copied text and small images with that device.")
+                .font(.caption).foregroundStyle(.secondary)
             Toggle("Allow paired phones to connect over Wi-Fi", isOn: $trustedConnections.allowTrustedPhones)
             Text("After one matching-code approval, trusted phones can connect while this Mac is awake, unlocked, running SideExtend and has capture/control permissions. No Pair a phone click is needed again. Turning this off closes phone-initiated Wi-Fi sessions; USB and Mac-initiated connections remain available.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -1954,28 +2141,37 @@ struct ContentView: View {
                         anchor: "Privacy_Accessibility",
                         request: { permissions.requestKeyboardFocus() }
                     )
-                    // macOS offers no API to query Local Network access, so
-                    // infer from discovery results and let the user check.
-                    permissionRow(
-                        "Local Network",
-                        granted: !controller.discovered.isEmpty,
-                        uncertain: controller.discovered.isEmpty,
-                        help: "Required for WiFi mode. If no device appears in the Devices list, allow SideExtend under Privacy & Security → Local Network on this Mac AND on the device — and keep the SideExtend app open there.",
-                        anchor: "Privacy_LocalNetwork"
-                    )
-            Button("Recheck permissions") { permissions.refresh() }
+                    LocalNetworkPermissionRow(status: localNetwork.status) {
+                        PermissionMonitor.openPrivacyPane("Privacy_LocalNetwork")
+                    }
+            Button("Recheck permissions") {
+                permissions.refresh()
+                recheckLocalNetwork()
+            }
                 .controlSize(.small)
         }
+        .onAppear { recheckLocalNetwork() }
+        .onDisappear { localNetwork.stop() }
+    }
+
+    private func recheckLocalNetwork() {
+        localNetwork.recheck(connectionEvidence: { [weak controller = controller] in
+            controller?.sessions.contains { session in
+                !session.failed && !session.transportPending && !session.onUSB
+                    && session.liveIsFresh()
+            } == true
+        })
     }
 
     @ViewBuilder
     private func permissionRow(_ title: String, granted: Bool, uncertain: Bool = false,
                                help: String, anchor: String,
                                request: (() -> Void)? = nil) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Image(systemName: uncertain ? "questionmark.circle.fill"
-                            : granted ? "checkmark.circle.fill" : "xmark.circle.fill")
-                .foregroundStyle(uncertain ? .orange : granted ? .green : .red)
+        MacRow {
+            MacIconWell(symbol: uncertain ? "questionmark.circle.fill"
+                            : granted ? "checkmark.circle.fill" : "xmark.circle.fill",
+                        tint: uncertain ? .orange : granted ? MacTheme.green : .red)
+        } content: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                 if uncertain || !granted {
@@ -1984,7 +2180,7 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Spacer()
+        } trailing: {
             if uncertain || !granted {
                 if let request {
                     Button("Grant…") { request() }
@@ -2012,7 +2208,7 @@ struct SessionRow: View {
     private var statusColor: Color {
         if session.status.hasPrefix("Extending") || session.status.hasPrefix("Mirroring")
             || session.status.hasPrefix("Connected") {
-            return .green
+            return MacTheme.green
         }
         if session.status.hasPrefix("Failed") || session.status.contains("stopped") {
             return .red
@@ -2022,21 +2218,26 @@ struct SessionRow: View {
 
     private static func latencyColor(_ ms: Double?) -> Color {
         guard let ms else { return .secondary }
-        return ms <= 30 ? .green : ms <= 60 ? .yellow : .orange
+        return ms <= 30 ? MacTheme.green : ms <= 60 ? .yellow : .orange
     }
 
     private static func fpsColor(_ fps: Int?) -> Color {
         guard let fps else { return .secondary }
-        return fps >= 50 ? .green : fps >= 28 ? .yellow : .orange
+        return fps >= 50 ? MacTheme.green : fps >= 28 ? .yellow : .orange
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 9, height: 9)
+        MacRow(alignment: .top) {
+            MacIconWell(symbol: DeviceGlyph.symbol(kind: entry.kind), tint: statusColor)
+                .accessibilityHidden(true)
+        } content: {
             VStack(alignment: .leading, spacing: 2) {
-                DeviceTitle(entry: entry)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 9, height: 9)
+                    DeviceTitle(entry: entry)
+                }
                 Text(session.failed ? "Connection failed" : session.transportLabel)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -2076,7 +2277,7 @@ struct SessionRow: View {
                 }
                 }
             }
-            Spacer()
+        } trailing: {
             RenameButton(entry: entry, controller: controller)
             // A live session recovers on its own (liveness watchdog, redial,
             // transport failover), so only a failed start gets a button.
@@ -2218,10 +2419,12 @@ struct DeviceNameEditor: View {
                 Button("Save") { save() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
+                    .buttonStyle(.macPrimary)
             }
             .controlSize(.small)
         }
         .padding(14)
+        .macSurface()
         .onAppear {
             text = entry.name
             focused = true
@@ -2277,6 +2480,7 @@ struct DisplaySizePicker: View {
         }
         .padding(14)
         .fixedSize()
+        .macSurface()
         .onAppear { session.refreshDisplaySize() }
     }
 
@@ -2287,3 +2491,42 @@ struct DisplaySizePicker: View {
     }
 }
 
+
+/// Production host for authenticated phone-initiated requests. An
+/// authenticated request (TLS-PSK + HMAC proof) carries the endpoint; a legacy
+/// `_opensidecar` Bonjour record is used when visible, never required.
+extension SenderController: PhoneConnectHost {
+    var phoneConnectCaptureAllowed: Bool { CGPreflightScreenCaptureAccess() }
+    var phoneConnectInputAllowed: Bool { InputInjector.hasInputControlPermission }
+    func legacyServiceVisible(receiverID: String) -> Bool { legacyResult(receiverID: receiverID) != nil }
+    func coveringSession(receiverID: String) -> PhoneConnectRouting.Existing? {
+        let session = legacyResult(receiverID: receiverID).flatMap { activeSession(coveringWiFi: $0) }
+            ?? activeSession(coveringReceiver: receiverID)
+        return session.map {
+            PhoneConnectRouting.Existing(id: $0.id, failed: $0.failed, onUSB: $0.onUSB, peer: $0.pairedPeerID,
+                                         pending: $0.transportPending, endpoint: pairedRoutes[receiverID]?.endpoint)
+        }
+    }
+    func boundPeer(receiverID: String) -> String? {
+        (UserDefaults.standard.dictionary(forKey: "duo.receiverPairBindings.v1") as? [String: String])?[receiverID]
+    }
+    func recordBinding(receiverID: String, peer: String) { recordReceiverBinding(receiverID, peer: peer) }
+    func endSession(id: String) {
+        if let session = sessions.first(where: { $0.id == id }) { end(session) }
+    }
+    func startPhoneInitiated(receiverID: String, peer: String, endpoint: NWEndpoint, viaLegacyService: Bool, preferVerifiedUSB: Bool) {
+        if preferVerifiedUSB, let cable = usbDevices.first(where: { installIDByUDID[$0.udid] == receiverID }) {
+            pairedRoutes[receiverID] = (peer, endpoint)
+            connect(to: .usb(udid: cable.udid), userInitiated: true, paired: (peer, endpoint), phoneInitiated: true)
+            return
+        }
+        if viaLegacyService, let result = legacyResult(receiverID: receiverID) {
+            connect(to: .wifi(result), userInitiated: true, paired: (peer, endpoint), phoneInitiated: true)
+        } else {
+            let route = PairedWiFiRoute(receiverID: receiverID, peer: peer,
+                                        sessionAlias: Self.rememberedSessionAlias(for: receiverID))
+            connect(to: .pairedWiFi(route), userInitiated: true, paired: (peer, endpoint), phoneInitiated: true)
+        }
+    }
+    func logPhoneConnect(_ line: String) { Log.info(line) }
+}

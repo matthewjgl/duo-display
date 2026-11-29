@@ -83,6 +83,15 @@ enum PeerUpdateSignal: Equatable {
 }
 
 final class StreamReceiver: ObservableObject {
+    @Published private(set) var remoteConnectionPath: RemoteHostCoordinator.Path?
+    @Published private(set) var macAudioUnavailable = false
+    private var advancedOptions = PhoneStreamingOptions()
+    #if os(iOS)
+    private let phoneAudio = PhoneAudioPlayback()
+    private var phoneClipboardConsent: Bool?  // receive queue, scoped to the current socket
+    private var clipboardCount: Int?           // main queue
+    private var clipboardConnection: ObjectIdentifier?
+    #endif
 
     @Published var status = "Starting…"
     @Published private(set) var networkGuidance: ConnectionGuidance?
@@ -130,12 +139,18 @@ final class StreamReceiver: ObservableObject {
     private var timingSamples:[Double] = []
     private var lastProbe = 0.0
     @Published private(set) var macSupportsArrangement = false
+    /// Display viewing (Shared/DisplayViewing.swift): which Mac display is shown.
+    @Published private(set) var macSupportsDisplayViews = false
+    @Published private(set) var displayViewState: DisplayViewState?
+    private var displayViewRestored = false
     @Published private(set) var phoneArrangement: PhoneArrangementReport?
     @Published private(set) var arrangementPending = false
     @Published private(set) var arrangementError: String?
     private var arrangementRequestID: String?
     private var arrangementWatchID: String?
     @Published private(set) var macSupportsKeyboard = false
+    /// The Mac admits Desk Mode physical keys (Esc, Tab, arrows, F-keys, shortcuts).
+    @Published private(set) var macSupportsKeyboardKeys = false
     @Published private(set) var keyboardPresentation = KeyboardPresentationState()
     @Published private(set) var keyboardError: String?
     private var keyboardNotice = ExpiringNotice()
@@ -170,6 +185,28 @@ final class StreamReceiver: ObservableObject {
 
     private var listener: NWListener?
     private var pairedListener: NWListener?
+    /// Purpose of the current paired listener (queue). Remote sessions announce
+    /// `session: remote` in hello; the Mac refuses any mismatch.
+    private var pairedRemote = false
+    private var exclusiveRemote = false
+    private var pairedRemoteMode: RemoteAccess.Mode = .desktop
+    /// Attempt nonce of the current remote listener (queue).
+    private var pairedRemoteSessionID: Data?
+    /// Main-thread: attempt nonce of the remote session actually ADOPTED (TLS done
+    /// on that attempt's listener). Clients must match it, never just `connected`.
+    @Published private(set) var remoteSessionID: Data?
+    @Published private(set) var trackpadOnlySessionID: Data?
+    /// Main-thread mirror for the UI: the live session is Remote Control.
+    @Published private(set) var remoteSession = false
+    @Published private(set) var remoteSecondDisplay = false
+    /// Remote Control Privacy Screen (Mac-confirmed state, never assumed).
+    @Published private(set) var macSupportsPrivacyScreen = false
+    /// Mac system actions this session offers (`welcome.macActions`). Main thread.
+    @Published private(set) var macActions: Set<MacAction> = []
+    /// This session carries Mac audio: it was requested and the link may carry it. Main thread.
+    @Published private(set) var sessionAudio = false
+    @Published private(set) var privacyScreenOn = false
+    @Published private(set) var privacyMessage: String?
     private var pairedIdentity: String?
     private var pairedKeyFingerprint: Data?
     private var pairedLANRequired = false
@@ -195,23 +232,54 @@ final class StreamReceiver: ObservableObject {
 
     /// Injecting a key is internal-only for the local receiver integration test.
     func startPairedStream(key: SymmetricKey, identity: String,
-                           onReady: ((NWEndpoint.Port) -> Void)?, authorize: @escaping () -> Bool = { true }) throws {
-        let secure = try NWListener(using: PairedTransport.parameters(key: key, identity: identity))
-        secure.service = NWListener.Service(name: PairedTransport.streamService(identity), type: PairedTransport.serviceType)
-        let fingerprint = key.withUnsafeBytes { Data(SHA256.hash(data: Data($0))) }
+                           onReady: ((NWEndpoint.Port) -> Void)?, authorize: @escaping () -> Bool = { true },
+                           remote: Bool = false, remoteSession: Data? = nil, preferredPort: UInt16? = nil, remoteMode: RemoteAccess.Mode = .desktop,
+                           requiredInterface: NWInterface.InterfaceType? = nil,
+                           exclusiveRemote: Bool = false,
+                           onFailure: ((NWError) -> Void)? = nil) throws {
+        // Remote Control: a different TLS suite (ECDHE-PSK only) and key purpose,
+        // never advertised over Bonjour. A LAN key/suite cannot reach this
+        // listener and a remote one cannot reach the LAN listener.
+        if remote { guard remoteSession?.count == 16 else { throw RemoteAccess.Failure.missingSession } }
+        let parameters = remote ? RemoteAccess.transportParameters(pairingKey: key, identity: identity, session: remoteSession!, mode: remoteMode)
+                                : PairedTransport.parameters(key: key, identity: identity)
+        if let requiredInterface { parameters.requiredInterfaceType = requiredInterface }
+        let secure = try NWListener(using: parameters,
+                                    on: preferredPort.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
+        if !remote {
+            secure.service = NWListener.Service(name: PairedTransport.streamService(identity), type: PairedTransport.serviceType)
+        }
+        // The remote attempt nonce is part of the fingerprint: a new attempt never
+        // reuses the previous attempt's listener (or its key).
+        let fingerprint = key.withUnsafeBytes { Data(SHA256.hash(data: Data($0) + (remoteSession ?? Data()) + Data(remoteMode.rawValue.utf8))) }
         queue.async {
-            if self.pairedIdentity == identity, self.pairedKeyFingerprint == fingerprint,
+            if self.pairedIdentity == identity, self.pairedKeyFingerprint == fingerprint, self.pairedRemote == remote,
                let existing = self.pairedListener, case .ready = existing.state, let port = existing.port {
                 secure.cancel()
                 onReady?(port)
                 return
             }
-            self.pairedIdentity = identity
             self.pairedKeyFingerprint = fingerprint
             self.pairedListener?.cancel()
             self.pendingPairedConnections.forEach { $0.cancel() }
             self.pendingPairedConnections.removeAll()
+            // Replacing the listener for another purpose/attempt/peer retires the
+            // session adopted from the old one: it can never stand in for the new attempt.
+            let previousIdentity = self.pairedIdentity
+            self.pairedIdentity = identity
+            if let adopted = self.pairedConnection, self.connection === adopted,
+               self.pairedRemote != remote || self.pairedRemoteSessionID != remoteSession || self.pairedRemoteMode != remoteMode || previousIdentity != identity {
+                Log.info("paired listener replaced — retiring the session from the previous listener")
+                self.closeSession(announcing: WireMessage.closing, status: "Switching connection", completion: nil)
+            }
             self.pairedListener = secure
+            self.pairedRemote = remote
+            self.exclusiveRemote = remote && exclusiveRemote
+            if self.exclusiveRemote {
+                self.pendingConnections.forEach { $0.cancel() }; self.pendingConnections.removeAll()
+            }
+            self.pairedRemoteMode = remoteMode
+            self.pairedRemoteSessionID = remote ? remoteSession : nil
             self.pairedLANRequired = true
             secure.newConnectionHandler = { [weak self, weak secure] candidate in
                 guard let self, let secure, self.pairedListener === secure else { candidate.cancel(); return }
@@ -224,7 +292,10 @@ final class StreamReceiver: ObservableObject {
                     self.onVideoQueue {
                     guard let secure, self.pairedListener === secure else { candidate.cancel(); return }
                     if case .ready = state {
-                        guard authorize(), !self.pairedAdmissionSuspended else { candidate.cancel(); self.pendingPairedConnections.removeAll { $0 === candidate }; return }
+                        guard authorize(), !self.pairedAdmissionSuspended,
+                              requiredInterface.map({ candidate.currentPath?.usesInterfaceType($0) == true }) ?? true else {
+                            candidate.cancel(); self.pendingPairedConnections.removeAll { $0 === candidate }; return
+                        }
                         guard self.pendingPairedConnections.contains(where: { $0 === candidate }) else {
                             candidate.cancel(); return
                         }
@@ -245,9 +316,25 @@ final class StreamReceiver: ObservableObject {
             secure.stateUpdateHandler = { [weak self, weak secure] state in
                 guard let self, let secure, self.pairedListener === secure else { return }
                 if case .ready = state, let port = secure.port { onReady?(port) }
+                if case .failed(let error) = state { onFailure?(error) }
             }
             secure.start(queue: self.queue)
         }
+    }
+    /// Close the REMOTE paired listener (if that is what is listening) without
+    /// touching whatever session is currently adopted (e.g. a USB takeover).
+    func stopRemoteListener() {
+        queue.async {
+            guard self.pairedRemote else { return }
+            self.pairedListener?.cancel(); self.pairedListener = nil
+            self.pendingPairedConnections.forEach { $0.cancel() }; self.pendingPairedConnections.removeAll()
+            self.pairedRemote = false; self.pairedRemoteSessionID = nil
+            if let c = self.pairedConnection, c !== self.connection { c.cancel() }
+        }
+    }
+    /// Test/diagnostic view of the paired listener (queue-synchronous).
+    func pairedListenerState() -> (exists: Bool, remote: Bool, session: Data?) {
+        queue.sync { (pairedListener != nil, pairedRemote, pairedRemoteSessionID) }
     }
     func disconnectPairedStream(stopListening: Bool = false) {
         queue.async {
@@ -256,7 +343,7 @@ final class StreamReceiver: ObservableObject {
             if let connection = self.connection, connection === self.pairedConnection {
                 self.closeSession(announcing: WireMessage.closing, status: "Disconnected", completion: nil)
             }
-            DispatchQueue.main.async { self.pairedSession = false }
+            DispatchQueue.main.async { self.pairedSession = false; self.remoteSession = false; self.remoteSessionID = nil; self.remoteSecondDisplay = false }
         }
     }
     /// Explicit UI disconnect applies to both paired Wi-Fi and cable sessions.
@@ -269,7 +356,7 @@ final class StreamReceiver: ObservableObject {
             self.closeSession(announcing:WireMessage.closing,status:"Disconnected",completion:{
                 self.pairedConnection = nil
                 DispatchQueue.main.async {
-                    self.pairedSession = false
+                    self.pairedSession = false; self.remoteSession = false; self.remoteSessionID = nil; self.remoteSecondDisplay = false
                     self.ensureListening()
                     completion?()
                 }
@@ -407,7 +494,7 @@ final class StreamReceiver: ObservableObject {
     // normalized [0,1] in video space; the sprite arrives as a PNG with its
     // hotspot anchor and size normalized against the Mac display. The anchor
     // and normalized coordinates use a TOP-LEFT origin (video space).
-    var onCursor: ((_ x: Double, _ y: Double, _ visible: Bool) -> Void)?
+    var onCursor: ((_ x: Double, _ y: Double, _ visible: Bool, _ localTrackpadMove: Bool) -> Void)?
     var onCursorImage: ((_ image: CGImage, _ anchor: CGPoint, _ normSize: CGSize) -> Void)?
     // The video view attaches only once frames are on screen — usually AFTER
     // the connect-time sprite already arrived (the sender re-sends it only
@@ -415,6 +502,24 @@ final class StreamReceiver: ObservableObject {
     // forever). Keep the latest of each so a late-attaching view replays
     // them. Main-thread, like the callbacks.
     private(set) var cursorState: (x: Double, y: Double, visible: Bool) = (0.5, 0.5, false)
+
+    // Phone-rendered pointer (Shared/LocalPointer.swift). The Mac advertises
+    // `pointerAck` in welcome; on an authenticated connection (paired TLS or
+    // the OS-trusted USB link) the phone opens a session with a fresh nonce.
+    // Ownership: `pointerNonce`/`pointerConnection` live on the receive queue
+    // and gate every incoming geometry/state message; the model lives on the
+    // main thread with the touch handlers and the cursor callbacks, so an
+    // accepted move reaches the cursor layer in the same run-loop turn.
+    // Legacy `cursor` positions (TCP or the unauthenticated UDP side channel)
+    // never move or rebase the model; while a session exists they are ignored.
+    @Published private(set) var macSupportsPointerAck = false
+    private var pointerNonce: String?                 // receive queue
+    private var pointerConnection: ObjectIdentifier?  // receive queue
+    private(set) var pointerModel = LocalPointerModel()   // main
+    /// Checked presses awaiting the Mac's answer (main). Press feedback (click
+    /// tick, drag hold) fires only for presses the Mac confirms it posted.
+    private var pointerPresses: [Int: TrackpadCommand] = [:]
+    private var pointerPressID = 0
     private(set) var cursorSprite: (image: CGImage, anchor: CGPoint, normSize: CGSize)?
 
     // Metal renderer path (experimental, "metalRenderer" setting): we decode
@@ -467,6 +572,7 @@ final class StreamReceiver: ObservableObject {
         var hevc: VideoCapability?
         var maxEncodeWide: Int?, maxEncodeHigh: Int?
         var maxPixelsPerSecond: Int?
+        var remoteMatchesDisplay = false
     }
     private var helloInputs = HelloInputs()
     private var inputsSnapshot: HelloInputs { locked { helloInputs } }
@@ -603,6 +709,21 @@ final class StreamReceiver: ObservableObject {
         queue.async { if let connection = self.connection { self.sendHello(on: connection) } }
     }
 
+    func setRemoteDisplayMatching(_ enabled: Bool) {
+        let changed = locked {
+            guard helloInputs.remoteMatchesDisplay != enabled else { return false }
+            helloInputs.remoteMatchesDisplay = enabled
+            return true
+        }
+        if changed {
+            queue.async {
+                guard self.pairedRemote, let connection = self.connection,
+                      connection === self.pairedConnection else { return }
+                self.sendHello(on: connection)
+            }
+        }
+    }
+
     /// Decode limits in the current orientation (PROTOCOL.md 6.5). Does not
     /// send: a rotation changes the limits and the panel together, so the
     /// caller passes the result to `setPanel`, which sends one consistent
@@ -668,12 +789,29 @@ final class StreamReceiver: ObservableObject {
     @MainActor func debugConfigureUIControls() {
         debugOffline = true
         connected = true;videoSize = CGSize(width:1440,height:900)
-        macProtocolVersion = WireProtocol.version;macSupportsTrackpad = true;macSupportsKeyboard = true;macSupportsArrangement = true;macSupportsShortcutGestures = true
+        macProtocolVersion = WireProtocol.version;macSupportsTrackpad = true;macSupportsKeyboard = true;macSupportsKeyboardKeys = true;macSupportsArrangement = true;macSupportsShortcutGestures = true
         gestureProfileID = "fixture-mac:fixture-phone";pairedSession = true
         let now = Date();indicator.linkAdopted(nil,now:now);indicator.linkReady(.wifi,now:now);indicator.firstFrame(now:now);publishSwitch(now:now)
         keyboardPresentation.receive(.init(token:"preview-field",kind:.editable,interaction:1,phoneIntent:false,
             region:UserDefaults.standard.bool(forKey:"DuoUIPreviewKeyboardZoom") ? CGRect(x:0.2,y:0.75,width:0.65,height:0.06) : nil))
         if UserDefaults.standard.bool(forKey:"DuoUIPreviewKeyboardZoom") { videoSize = CGSize(width:900,height:1440) }
+        // Display-viewing fixture: own + built-in + two external monitors.
+        macSupportsDisplayViews = true; displayViewRestored = true
+        macActions = Set(MacAction.allCases); sessionAudio = true
+        let viewing = UserDefaults.standard.string(forKey:"DuoUIPreviewDisplayViewing") ?? DisplayViewWire.ownToken
+        displayViewState = DisplayViewState(displays:[
+            .init(id:"fixture-left",name:"LG UltraFine",kind:.external,frame:CGRect(x:-4160,y:-111,width:1600,height:1440),main:false),
+            .init(id:"fixture-dell",name:"DELL U2723QE",kind:.external,frame:CGRect(x:-2560,y:-111,width:2560,height:1440),main:false),
+            .init(id:"fixture-builtin",name:"Built-in Retina Display",kind:.builtIn,frame:CGRect(x:0,y:0,width:2056,height:1329),main:true),
+            .init(id:DisplayViewWire.ownToken,name:"This iPhone",kind:.own,frame:CGRect(x:2056,y:400,width:852,height:393),main:false),
+        ],viewing:viewing,follow:UserDefaults.standard.bool(forKey:"DuoUIPreviewDisplayFollow"),switching:false,notice:nil,seq:1)
+    }
+    /// Offline fixture only: reflect a display-view request locally.
+    private func debugApplyDisplayView(_ request:DisplayViewRequest) {
+        guard debugOffline,let state = displayViewState else { return }
+        displayViewState = DisplayViewState(displays:state.displays,viewing:request.target ?? state.viewing,
+                                            follow:request.target != nil ? false : (request.follow ?? state.follow),
+                                            switching:false,notice:nil,seq:state.seq+1)
     }
     func debugGoOffline() { debugOffline = true }
     #endif
@@ -784,6 +922,9 @@ final class StreamReceiver: ObservableObject {
         queue.async {
             guard paused != self.renderingPaused else { return }
             self.renderingPaused = paused
+            #if os(iOS)
+            if paused { self.phoneAudio.reset() }
+            #endif
             Log.info(paused ? "rendering paused (backgrounded)" : "rendering resumed")
             if !paused {
                 self.displayLayer.flush()
@@ -958,6 +1099,7 @@ final class StreamReceiver: ObservableObject {
     /// reorder, and a stale position after a fresh one reads as jitter, so
     /// anything at or below the last seen sequence is dropped.
     private func handleCursorDatagram(_ data: Data) {
+        guard pointerNonce == nil else { return }   // never authoritative for the local pointer
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               obj["type"] as? String == "cursor",
               let seq = (obj["s"] as? NSNumber)?.uint64Value else { return }
@@ -1020,6 +1162,7 @@ final class StreamReceiver: ObservableObject {
         }
         current.newConnectionHandler = { [weak self, weak current] conn in
             guard let self, let current, self.listener === current, self.discoveryActive else { conn.cancel(); return }
+            guard !(self.pairedRemote && self.exclusiveRemote && self.pairedListener != nil) else { conn.cancel(); return }
             guard Self.allowsPlainChannel(endpoint: conn.endpoint, requiresPairing: self.pairedLANRequired) else {
                 conn.cancel()
                 Log.info("Rejected unpaired LAN stream; matching-code pairing is required")
@@ -1136,14 +1279,35 @@ final class StreamReceiver: ObservableObject {
 
     private func adopt(_ conn: NWConnection, greeted: Bool = false, initialData: Data? = nil,
                        authenticated: Bool = false) {
-        guard authenticated || Self.allowsPlainChannel(endpoint: conn.endpoint, requiresPairing: pairedLANRequired) else {
+        guard authenticated || (!(pairedRemote && exclusiveRemote && pairedListener != nil) &&
+                Self.allowsPlainChannel(endpoint: conn.endpoint, requiresPairing: pairedLANRequired)) else {
             conn.cancel()
             return
         }
         pairedConnection = authenticated ? conn : nil
+        let isRemote = authenticated && pairedRemote
+        let sessionID = isRemote ? pairedRemoteSessionID : nil
+        let secondDisplay = isRemote && pairedRemoteMode == .secondDisplay
+        let trackpadOnly = isRemote && pairedRemoteMode == .trackpad
+        DispatchQueue.main.async {
+            self.remoteSession = isRemote
+            self.remoteSessionID = sessionID
+            self.remoteSecondDisplay = secondDisplay
+            self.trackpadOnlySessionID = nil
+        }
         DispatchQueue.main.async { self.pairedSession = authenticated }
         if greeted { Log.info("newcomer proved itself — adopting it as the session") }
-        transport = DirectCable.isLoopback(conn.endpoint) ? "USB" : "WiFi"
+        // A Remote Control session reaches the remote TLS listener through the
+        // local relay splice, i.e. FROM LOOPBACK. Address shape must never turn
+        // it into the OS-trusted USB cable: it is labelled and handled as remote.
+        transport = isRemote ? "Remote" : DirectCable.isLoopback(conn.endpoint) ? "USB" : "WiFi"
+        advancedOptions = PhoneStreamingOptions.load()
+        #if os(iOS)
+        phoneAudio.reset()
+        phoneAudio.setMuted(!advancedOptions.playAudio)
+        phoneAudio.setVolume(PhoneStreamingOptions.volume())
+        phoneClipboardConsent = nil
+        #endif
         // Loopback is certain (usbmuxd). A network socket's interface is only
         // known once it is ready (onReady), so it is not labelled before.
         let adoptedTransport: StreamTransport? = transport == "USB" ? .usb : nil
@@ -1153,7 +1317,11 @@ final class StreamReceiver: ObservableObject {
         for (id, entry) in controlOutboxes where id != ObjectIdentifier(conn) { entry.writer.invalidate() }
         controlOutboxes = controlOutboxes.filter { $0.key == ObjectIdentifier(conn) }
         controlOutboxLock.unlock()
-        DispatchQueue.main.async { self.resetPhoneKeyboardSession(); self.resetPhoneArrangementSession() }
+        let audio = !trackpadOnly && advancedOptions.captureAudio && (authenticated || transport == "USB")
+        DispatchQueue.main.async {
+            self.resetPhoneKeyboardSession(); self.resetPhoneArrangementSession(); self.resetDisplayViewSession()
+            self.sessionAudio = audio
+        }
         // The race is decided: rival candidates die here.
         for pending in pendingConnections where pending !== conn { pending.cancel() }
         pendingConnections.removeAll()
@@ -1164,6 +1332,7 @@ final class StreamReceiver: ObservableObject {
         // sender to open its own flow after hello.
         cursorConnection?.cancel()
         cursorConnection = nil
+        endPointerSession()
         // While a USB/Wi-Fi switch is on screen the previous picture stays
         // under the dim until the new link's first frame replaces it.
         resetStreamState(keepLastImage: switchHolding)
@@ -1177,7 +1346,7 @@ final class StreamReceiver: ObservableObject {
         DispatchQueue.main.async {
             self.cursorState = (0.5, 0.5, false)
             self.cursorSprite = nil
-            self.onCursor?(0.5, 0.5, false)
+            self.onCursor?(0.5, 0.5, false, false)
         }
         var readied = false   // video-queue only, including delayed .ready callbacks
         let onReady: () -> Void = { [weak self] in
@@ -1186,7 +1355,7 @@ final class StreamReceiver: ObservableObject {
             self.lastDataReceived = Date()
             // Non-loopback is WiFi only if the path says so: a Mac receiver on
             // a Thunderbolt Bridge or USB-C peer link is a cable too.
-            if self.transport != "USB", let path = conn.currentPath {
+            if self.transport != "USB", self.transport != "Remote", let path = conn.currentPath {
                 self.transport = path.usesInterfaceType(.wifi) ? "WiFi" : "Cable"
             }
             let ready = StreamTransport(receiverLabel: self.transport)
@@ -1273,7 +1442,45 @@ final class StreamReceiver: ObservableObject {
     private func handleVideoChannelJSON(_ data: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else { return }
+        if pairedRemoteMode == .trackpad, connection === pairedConnection {
+            switch type {
+            case WireMessage.welcome, WireMessage.sessionEnd, WireMessage.updateRequired,
+                 "ping", "pong", "remotePath", "trackpadTiming", "trackpadGestureResult", "trackpadFeedback": break
+            default: return
+            }
+        }
         switch type {
+        case "remotePath":
+            guard pairedRemote, connection != nil, connection === pairedConnection,
+                  let raw = obj["path"] as? String,
+                  let path = RemoteHostCoordinator.Path(rawValue: raw), path != .connecting else { return }
+            DispatchQueue.main.async { self.remoteConnectionPath = path }
+        #if os(iOS)
+        case "phoneAudioUnavailable":
+            guard connection != nil, connection === pairedConnection || transport == "USB",
+                  advancedOptions.captureAudio else { return }
+            DispatchQueue.main.async { self.macAudioUnavailable = true }
+        case "phoneAudio":
+            guard !renderingPaused, connection != nil, connection === pairedConnection || transport == "USB",
+                  advancedOptions.captureAudio, let packet = PhoneAudioPacket(obj) else { return }
+            phoneAudio.receive(packet, delay: advancedOptions.safeAudioDelay)
+        case "phoneClipboardCapability":
+            guard let conn = connection, conn === pairedConnection || transport == "USB" else { return }
+            let macAllows = obj["enabled"] as? Bool == true
+            DispatchQueue.main.async { [weak self, weak conn] in
+                guard let self, let conn else { return }
+                self.pollPhoneClipboard(on: conn, macAllows: macAllows)
+            }
+        case "phoneClipboard":
+            guard phoneClipboardConsent == true, let conn = connection, conn === pairedConnection || transport == "USB",
+                  let item = PhoneClipboardItem(obj) else { return }
+            DispatchQueue.main.async { [weak self, weak conn] in
+                guard let self, let conn, PhoneClipboardSharing.active,
+                      PhoneStreamingOptions.load().autoClipboard,
+                      self.queue.sync(execute: { self.connection === conn && self.phoneClipboardConsent == true }) else { return }
+                self.clipboardCount = PhoneClipboardSharing.apply(item)
+            }
+        #endif
         case "pong":
             guard let t1 = obj["t"] as? Double, let mt = obj["mt"] as? Double else { return }
             let t2 = nowMs
@@ -1315,6 +1522,16 @@ final class StreamReceiver: ObservableObject {
                 self.cursorSprite = (image, anchor, normSize)
                 self.onCursorImage?(image, anchor, normSize)
             }
+        case "privacyState":
+            let on = obj["on"] as? Bool == true, message = obj["message"] as? String
+            DispatchQueue.main.async {
+                guard self.macSupportsPrivacyScreen else { return }
+                self.privacyScreenOn = on; self.privacyMessage = message.map { String($0.prefix(200)) }
+            }
+        case DisplayViewWire.state:
+            guard let data = try? JSONSerialization.data(withJSONObject:obj),
+                  let state = try? JSONDecoder().decode(DisplayViewState.self,from:data) else { return }
+            DispatchQueue.main.async { self.applyDisplayViewState(state) }
         case "phoneArrangementState":
             guard let data = try? JSONSerialization.data(withJSONObject:obj), let report = try? JSONDecoder().decode(PhoneArrangementReport.self,from:data) else { return }
             let response = obj["requestID"] as? String
@@ -1323,6 +1540,37 @@ final class StreamReceiver: ObservableObject {
                 self.phoneArrangement = report; self.arrangementError = nil
                 if response != nil && response == self.arrangementRequestID {
                     self.arrangementPending = false; self.arrangementRequestID = nil
+                }
+            }
+        case PointerWire.geometry:
+            guard let nonce = pointerSessionNonce(obj), let geometry = PointerGeometry(obj) else { return }
+            DispatchQueue.main.async {
+                guard self.pointerModel.applyGeometry(geometry, session: nonce) else { return }
+                self.publishPointer()
+            }
+        case PointerWire.state:
+            guard let nonce = pointerSessionNonce(obj),
+                  let s = obj["s"] as? Int, let a = obj["a"] as? Int, let g = obj["g"] as? Int,
+                  let x = (obj["x"] as? NSNumber)?.doubleValue, let y = (obj["y"] as? NSNumber)?.doubleValue,
+                  let rx = (obj["rx"] as? NSNumber)?.doubleValue, let ry = (obj["ry"] as? NSNumber)?.doubleValue else { return }
+            DispatchQueue.main.async {
+                guard self.pointerModel.applyState(s: s, a: a, epoch: g, point: CGPoint(x: x, y: y),
+                                                   remainder: CGPoint(x: rx, y: ry), session: nonce) else { return }
+                self.publishPointer()
+            }
+        case PointerWire.press:
+            guard let nonce = pointerSessionNonce(obj), let action = obj["action"] as? String,
+                  let accepted = obj["accepted"] as? Bool else { return }
+            let reason = obj["reason"] as? String, pid = obj["pid"] as? Int
+            DispatchQueue.main.async { self.pointerPressAnswered(session: nonce, pid: pid, action: action, accepted: accepted, reason: reason) }
+        case "trackpadFeedback":
+            guard pairedRemoteMode == .trackpad, let conn = connection, conn === pairedConnection,
+                  let session = pairedRemoteSessionID, let id = obj["id"] as? Int else { return }
+            DispatchQueue.main.async {
+                guard self.connection === conn, self.trackpadOnlySessionID == session,
+                      let command = self.pointerPresses.removeValue(forKey: id) else { return }
+                if let feedback = self.feedbackState.trackpad(command, accepted: obj["accepted"] as? Bool == true) {
+                    self.inputFeedback?(feedback)
                 }
             }
         case "trackpadGestureResult":
@@ -1349,7 +1597,7 @@ final class StreamReceiver: ObservableObject {
             guard let data = try? JSONSerialization.data(withJSONObject:obj), let report = try? JSONDecoder().decode(KeyboardFocusReport.self,from:data) else { return }
             DispatchQueue.main.async {
                 guard self.macSupportsKeyboard else { return }
-                self.keyboardPresentation.receive(report)
+                self.keyboardPresentation.receive(report, automaticallyPresent: PhoneStreamingOptions.load().autoKeyboard)
             }
         case "keyboardAck":
             guard let sequence = obj["sequence"] as? Int, let focus = obj["focus"] as? String else { return }
@@ -1366,14 +1614,39 @@ final class StreamReceiver: ObservableObject {
             // older than we support, it's the Mac that needs updating — and an
             // old Mac can't diagnose that itself, so we surface it here.
             let macPV = obj["pv"] as? Int ?? WireProtocol.assumedWhenAbsent
+            // Session mode is negotiated, never inferred: a remote transport must
+            // be answered by a Mac that knows it is serving Remote Control.
+            let declaredMode = obj["session"] as? String
+            let expectedMode = pairedRemote ? pairedRemoteMode.rawValue : nil
+            if connection === pairedConnection, declaredMode != expectedMode {
+                Log.info("session mode mismatch — closing")
+                closeSession(announcing: WireMessage.closing, status: "Session mode mismatch", completion: nil)
+                return
+            }
             let gestureProfile = connection === pairedConnection ? pairedIdentity : nil
-            DispatchQueue.main.async {
+            let pointerAck = macPV >= WireProtocol.trackpadWireVersion && obj["trackpad"] as? Bool == true
+                && obj[PointerWire.capability] as? Bool == true
+            let trackpadOnlyID = declaredMode == RemoteAccess.Mode.trackpad.rawValue &&
+                connection === pairedConnection ? pairedRemoteSessionID : nil
+            beginPointerSessionIfTrusted(offered: pointerAck)
+            let actions = MacAction.offered(by: obj)
+            DispatchQueue.main.async { [weak conn = connection] in
+                guard let conn, self.connection === conn else { return }
+                self.macActions = actions
                 self.gestureProfileID = gestureProfile
                 self.macProtocolVersion = macPV
                 self.macSupportsTrackpad = macPV >= WireProtocol.trackpadWireVersion && obj["trackpad"] as? Bool == true
+                self.trackpadOnlySessionID = self.macSupportsTrackpad ? trackpadOnlyID : nil
+                self.macSupportsPointerAck = pointerAck
                 self.macSupportsShortcutGestures = macPV >= WireProtocol.gestureWireVersion && obj["shortcutGestures"] as? Bool == true
                 self.macSupportsKeyboard = macPV >= WireProtocol.keyboardWireVersion && obj["keyboard"] as? Bool == true
+                self.macSupportsKeyboardKeys = self.macSupportsKeyboard && obj["keyboardKeys"] as? Bool == true
                 self.macSupportsArrangement = macPV >= WireProtocol.arrangementWireVersion && obj["displayArrangement"] as? Bool == true
+                let views = macPV >= WireProtocol.displayViewWireVersion && obj["displayViews"] as? Bool == true
+                if !views { self.displayViewState = nil }
+                self.macSupportsDisplayViews = views
+                self.macSupportsPrivacyScreen = declaredMode == RemoteAccess.Mode.desktop.rawValue && obj["privacyScreen"] as? Bool == true
+                self.privacyScreenOn = false
             }
             if macPV < WireProtocol.minSupportedPeer {
                 let msg = "SideExtend on the connecting computer is too old for this \(deviceKind) app. Update it there to reconnect."
@@ -1439,6 +1712,7 @@ final class StreamReceiver: ObservableObject {
     /// after (and override) a newer UDP position. Old senders put no `s` on
     /// TCP frames; those apply unconditionally, as before.
     private func applyCursor(_ obj: [String: Any]) {
+        guard pointerNonce == nil else { return }
         if let seq = (obj["s"] as? NSNumber)?.uint64Value {
             guard seq > lastCursorSeq else { return }
             lastCursorSeq = seq
@@ -1449,7 +1723,7 @@ final class StreamReceiver: ObservableObject {
         cursorUpdatesThisWindow += 1
         DispatchQueue.main.async {
             self.cursorState = (x, y, visible)
-            self.onCursor?(x, y, visible)
+            self.onCursor?(x, y, visible, false)
         }
     }
 
@@ -1502,6 +1776,12 @@ final class StreamReceiver: ObservableObject {
         ]
         let panel = panelOverride ?? PanelAnnouncement(
             pixelsWide: devicePixelsWide, pixelsHigh: devicePixelsHigh, scale: deviceScale)
+        #if os(iOS)
+        if conn === connection && (conn === pairedConnection || transport == "USB") {
+            hello[PhoneStreamingOptions.wireKey] = advancedOptions.encoded.base64EncodedString()
+            if let cap = advancedOptions.frameRateCap { hello["displayMaxFrameRate"] = min(displayMaxFrameRate, cap) }
+        }
+        #endif
         hello["panel"] = panel.json
         if let nameSource {   // PROTOCOL.md 6.9
             hello["name"] = announcedName ?? serviceName
@@ -1530,6 +1810,10 @@ final class StreamReceiver: ObservableObject {
         // so a sender never dials a port nobody answers on.
         let announcesCursorPort = includeCursorPort && cursorListenerReady && conn !== pairedConnection
         if announcesCursorPort { hello["cursorPort"] = Int(cursorPort) }
+        if conn === pairedConnection && pairedRemote {
+            hello["session"] = pairedRemoteMode.rawValue
+            if pairedRemoteMode == .desktop { hello["remoteMatchesDisplay"] = inputs.remoteMatchesDisplay }
+        }
         // Additive: decode ceiling (PROTOCOL.md 6.5) — ask for the full
         // desktop but a stream no larger than this machine can decode.
         if let maxEncodeWide, let maxEncodeHigh {
@@ -1615,7 +1899,95 @@ final class StreamReceiver: ObservableObject {
         var msg: [String: Any] = ["type": "touch", "phase": phase, "x": x, "y": y]
         if phase == "ended",typingIntent,macSupportsKeyboard { msg["keyboardIntent"] = recordKeyboardInteraction() }
         if let offset = clockOffsetMs { msg["t"] = nowMs + offset }
-        return sendControl(msg)
+        let accepted = sendControl(msg)
+        if phase == "began", accepted { keyboardPresentation.setPointerPress(.touch, down: true) }
+        if phase == "ended" || phase == "cancelled", keyboardPresentation.pointerHeld {
+            keyboardPresentation.setPointerPress(.touch, down: false)
+        }
+        return accepted
+    }
+
+    /// Per paired Mac (gesture profile = verified pair identity) and per mode.
+    /// A cable session without a pair identity has its own single scope.
+    private var displayViewScope: String { (gestureProfileID ?? "cable") + (remoteSession && !remoteSecondDisplay ? "|remote" : "|extend") }
+    func resetDisplayViewSession() {
+        macSupportsDisplayViews = false; displayViewState = nil; displayViewRestored = false
+        macSupportsPrivacyScreen = false; privacyScreenOn = false; privacyMessage = nil
+        macActions = []; sessionAudio = false
+        remoteConnectionPath = nil
+        macAudioUnavailable = false
+    }
+    /// Main thread. The first report on a connection restores the saved choice
+    /// (a remembered monitor that is gone simply leaves the own display shown).
+    private func applyDisplayViewState(_ state: DisplayViewState) {
+        guard macSupportsDisplayViews else { return }
+        if let current = displayViewState, current.seq > state.seq, current.displays == state.displays { return }
+        displayViewState = state
+        guard !displayViewRestored else { return }
+        displayViewRestored = true
+        if let request = DisplayViewPreference.load(scope: displayViewScope).restoreRequest(for: state) { sendControl(request.object) }
+    }
+    /// Ask the Mac to turn its Privacy Screen on/off. The UI reflects only the
+    /// state the Mac reports back.
+    func setPrivacyScreen(_ on: Bool) {
+        guard connected, macSupportsPrivacyScreen else { return }
+        privacyMessage = nil
+        sendControl(["type": "privacyScreen", "on": on])
+    }
+
+    /// Ask the Mac for an action it offers (PROTOCOL.md 6.11).
+    func performMacAction(_ action: MacAction) {
+        guard connected, macActions.contains(action) else { return }
+        sendControl(action.message)
+    }
+
+    #if os(iOS)
+    func setPhoneAudioPlayback(_ on: Bool) { phoneAudio.setMuted(!on) }
+    func setPhoneAudioVolume(_ level: Double) { phoneAudio.setVolume(level) }
+
+    @MainActor private func pollPhoneClipboard(on conn: NWConnection, macAllows: Bool) {
+        let allowed = macAllows && PhoneClipboardSharing.active &&
+            PhoneStreamingOptions.load().autoClipboard
+        let connectionID = ObjectIdentifier(conn)
+        if clipboardConnection != connectionID || !allowed {
+            clipboardConnection = connectionID
+            clipboardCount = nil
+        }
+        var item: PhoneClipboardItem?
+        if allowed {
+            let change = PhoneClipboardSharing.change(since: clipboardCount)
+            clipboardCount = change.count
+            item = change.item
+        }
+        let outgoing = item
+        queue.async {
+            guard self.connection === conn, conn === self.pairedConnection || self.transport == "USB" else { return }
+            if self.phoneClipboardConsent != allowed {
+                self.phoneClipboardConsent = allowed
+                self.sendControl(["type": "phoneClipboardConsent", "enabled": allowed], on: conn)
+            }
+            if allowed, let outgoing { self.sendControl(outgoing.object, on: conn) }
+        }
+    }
+    #endif
+    /// Show a specific Mac display. Turns Follow Mouse off and remembers the choice.
+    func selectDisplayView(_ token: String) {
+        guard connected, macSupportsDisplayViews else { return }
+        DisplayViewPreference(follow: false, selection: token).save(scope: displayViewScope)
+        #if DEBUG
+        if debugOffline { debugApplyDisplayView(DisplayViewRequest(target: token)); return }
+        #endif
+        sendControl(DisplayViewRequest(target: token).object)
+    }
+    /// Follow Mouse on: show whichever display has the pointer. Off: keep the current view.
+    func setFollowMouse(_ on: Bool) {
+        guard connected, macSupportsDisplayViews else { return }
+        let viewing = displayViewState?.viewing
+        DisplayViewPreference(follow: on, selection: on ? DisplayViewPreference.load(scope: displayViewScope).selection : viewing).save(scope: displayViewScope)
+        #if DEBUG
+        if debugOffline { debugApplyDisplayView(DisplayViewRequest(follow: on)); return }
+        #endif
+        sendControl(DisplayViewRequest(follow: on).object)
     }
 
     func resetPhoneArrangementSession() {
@@ -1658,7 +2030,7 @@ final class StreamReceiver: ObservableObject {
     func resetPhoneKeyboardSession() {
         macSupportsShortcutGestures = false;pendingGestureID = nil;probeStart = nil;feedbackState.reset()
         let unconfirmed = keyboardDelivery.count > 0
-        macSupportsKeyboard = false
+        macSupportsKeyboard = false; macSupportsKeyboardKeys = false
         keyboardPresentation.disconnect(); keyboardSequence = 0; keyboardInteraction = 0; keyboardDelivery.reset()
         if unconfirmed { showKeyboardError("Connection changed before keyboard delivery was confirmed. Check the Mac field before retrying.") }
     }
@@ -1671,12 +2043,25 @@ final class StreamReceiver: ObservableObject {
     var resignPhoneKeyboard: (() -> Void)?
     func hidePhoneKeyboard() { resignPhoneKeyboard?(); keyboardPresentation.dismiss() }
     func sendKeyboard(_ action: KeyboardCommand.Action, text: String? = nil) {
-        guard macSupportsKeyboard, keyboardPresentation.visible, let focus = keyboardPresentation.focus, focus.allowsTyping else { return }
+        guard keyboardPresentation.acceptsNativeText, action != .key else { return }
+        _ = deliverKeyboard(action,text:text,key:nil,modifiers:nil,manual:keyboardPresentation.manual)
+    }
+    /// Desk Mode's persistent keyboard. Typing on it is explicit intent, like
+    /// opening Keyboard manually: the same focus-token/sequence admission
+    /// applies, and secure, permission-required or unavailable focus is refused.
+    /// Text never leaves this call except inside the authenticated frame.
+    @discardableResult
+    func sendDeskKeyboard(_ action: KeyboardCommand.Action, text: String? = nil, key: String? = nil, modifiers: [String]? = nil) -> Bool {
+        if action == .key { guard macSupportsKeyboardKeys, KeyboardPhysicalKey.valid(key:key,modifiers:modifiers) else { return false } }
+        return deliverKeyboard(action,text:text,key:key,modifiers:action == .key ? KeyboardPhysicalKey.canonical(modifiers ?? []) : nil,manual:true)
+    }
+    private func deliverKeyboard(_ action: KeyboardCommand.Action, text: String?, key: String?, modifiers: [String]?, manual: Bool) -> Bool {
+        guard macSupportsKeyboard, let focus = keyboardPresentation.focus, focus.allowsTyping else { return false }
         keyboardSequence += 1
-        let command = KeyboardCommand(sequence:keyboardSequence,focus:focus.token,action:action,text:text,manual:keyboardPresentation.manual)
-        guard let data = try? JSONEncoder().encode(command), var object = try? JSONSerialization.jsonObject(with:data) as? [String:Any] else { return }
+        let command = KeyboardCommand(sequence:keyboardSequence,focus:focus.token,action:action,text:text,manual:manual,key:key,modifiers:modifiers)
+        guard let data = try? JSONEncoder().encode(command), var object = try? JSONSerialization.jsonObject(with:data) as? [String:Any] else { return false }
         guard let conn = connection, keyboardDelivery.register(keyboardSequence,focus:focus.token) else {
-            showKeyboardError("Keyboard delivery is delayed. Check the Mac field before retrying."); keyboardPresentation.dismiss(); return
+            showKeyboardError("Keyboard delivery is delayed. Check the Mac field before retrying."); keyboardPresentation.dismiss(); return false
         }
         let sequence = keyboardSequence, token = focus.token
         if action == .enter { object["keyboardIntent"] = recordKeyboardInteraction() }
@@ -1686,12 +2071,83 @@ final class StreamReceiver: ObservableObject {
             self.showKeyboardError("Keyboard delivery was not confirmed. Check the Mac field before retrying; text was not resent.")
             self.keyboardPresentation.dismiss()
         }
+        return true
     }
-    func resetInputs() { feedbackState.reset();sendControl(["type": "inputReset"]) }
+    func resetInputs() {
+        feedbackState.reset();pointerModel.resetRemainder();pointerPresses.removeAll()
+        sendControl(["type": "inputReset"])
+        if keyboardPresentation.pointerHeld { keyboardPresentation.releasePointerPresses() }
+    }
+
+    // MARK: - Phone-rendered pointer
+
+    /// Receive queue. Authenticated transports only: the paired TLS session or
+    /// the OS-trusted USB (usbmux loopback) link; never a plain LAN channel.
+    private func beginPointerSessionIfTrusted(offered: Bool) {
+        guard let conn = connection else { return }
+        let trusted = conn === pairedConnection || transport == "USB"
+        guard offered, trusted else { endPointerSession(); return }
+        guard pointerConnection != ObjectIdentifier(conn) else { return }   // welcome repeats on every hello
+        let nonce = UUID().uuidString
+        pointerNonce = nonce; pointerConnection = ObjectIdentifier(conn)
+        // Begin the model and queue the sync on main: every move numbered by
+        // this session is queued after the sync, in the same control outbox.
+        DispatchQueue.main.async {
+            self.pointerModel.begin(session: nonce)
+            self.sendControl(["type": PointerWire.sync, "n": nonce], on: conn)
+        }
+    }
+    /// Receive queue.
+    private func endPointerSession() {
+        guard pointerNonce != nil || pointerConnection != nil else { return }
+        pointerNonce = nil; pointerConnection = nil
+        DispatchQueue.main.async {
+            self.pointerModel.end(); self.pointerPresses.removeAll()
+            self.macSupportsPointerAck = false
+        }
+    }
+    /// Receive queue: the message belongs to the live session on its connection.
+    private func pointerSessionNonce(_ obj: [String: Any]) -> String? {
+        guard let nonce = pointerNonce, let conn = connection, pointerConnection == ObjectIdentifier(conn),
+              obj["n"] as? String == nonce else { return nil }
+        return nonce
+    }
+    /// Main thread: draw the predicted pointer on the existing cursor callback.
+    private func publishPointer(localTrackpadMove: Bool = false) {
+        guard let video = pointerModel.video(now: ProcessInfo.processInfo.systemUptime) else { return }
+        cursorState = (video.x, video.y, video.visible)
+        onCursor?(video.x, video.y, video.visible, localTrackpadMove)
+    }
+    /// Main thread: the Mac's answer to a checked press. A late answer for a
+    /// press already released/reset/superseded is ignored: no phantom hold.
+    private func pointerPressAnswered(session: String, pid: Int?, action: String, accepted: Bool, reason: String?) {
+        guard pointerModel.session == session else { return }
+        if reason == "releasedElsewhere" { showKeyboardError(PointerNoticeCopy.dragEndedElsewhere); return }
+        guard let pid, let command = pointerPresses.removeValue(forKey: pid) else { return }
+        if accepted {
+            if let feedback = feedbackState.trackpad(command, accepted: true) { inputFeedback?(feedback) }
+        } else if reason != "ignored" {
+            showKeyboardError(PointerNoticeCopy.refused(action: action, reason: reason ?? "unconfirmed"))
+        }
+    }
+    /// Any queue: the outbox discarded movement that never reached the Mac.
+    /// Only for moves of the session still live: an old socket's outbox
+    /// failing after reconnect must not touch a new session's sequences.
+    func pointerMovesDiscarded(_ object: [String: Any]) {
+        guard object["type"] as? String == "trackpad", object["action"] as? String == "move",
+              let session = object["n"] as? String, let q = object["q"] as? Int else { return }
+        DispatchQueue.main.async {
+            guard self.pointerModel.discarded(from: q, through: q, session: session) else { return }
+            self.publishPointer()
+        }
+    }
 
     var trackpadSpeedLevel: () -> Int = { TrackpadSpeed.load() }
     var gesturePreferences: (() -> TrackpadGesturePreferences)?
-    func sendTrackpad(_ command: TrackpadCommand) {
+    /// `atVideo`: the press targets an absolute video point the caller just
+    /// moved the pointer to with `sendTouch(phase:"moved")` (Touch mode's
+    /// two-finger tap), not the predicted relative pointer.
+    func sendTrackpad(_ command: TrackpadCommand, atVideo: (x: Double, y: Double)? = nil) {
         guard let command = TrackpadSpeed.apply(command, level: trackpadSpeedLevel()) else { return }
         guard macSupportsTrackpad else { return }
         var msg: [String: Any] = ["type": "trackpad"]
@@ -1701,8 +2157,16 @@ final class StreamReceiver: ObservableObject {
             default: break
             }
         }
+        let pointerNow = ProcessInfo.processInfo.systemUptime
+        var pointerMove: LocalPointerModel.Pending?
         switch command {
-        case .move(let x, let y): msg["action"] = "move"; msg["dx"] = x; msg["dy"] = y
+        case .move(let x, let y):
+            msg["action"] = "move"
+            if pointerModel.session != nil {
+                // Whole points only; the sub-point remainder stays on the phone.
+                guard let session = pointerModel.session, let move = pointerModel.move(dx: x, dy: y, now: pointerNow) else { return }
+                pointerMove = move; msg["dx"] = move.dx; msg["dy"] = move.dy; msg["q"] = move.q; msg["n"] = session
+            } else { msg["dx"] = x; msg["dy"] = y }
         case .scroll(let x, let y): msg["action"] = "scroll"; msg["dx"] = x; msg["dy"] = y
         case .click(let n): msg["action"] = "click"; msg["count"] = n
         case .secondaryClick: msg["action"] = "secondaryClick"
@@ -1710,13 +2174,61 @@ final class StreamReceiver: ObservableObject {
         case .dragEnded: msg["action"] = "dragEnded"
         case .swipe(let fingers,let direction): sendShortcutGesture(fingers:fingers,direction:direction);return
         }
-        if case .dragBegan = command { hidePhoneKeyboard() }
+        // Presses and the release carry the position the user is looking at;
+        // the Mac posts a press only where its real pointer agrees, and answers.
+        var checkedPress: Int?
+        if trackpadOnlySessionID != nil {
+            switch command {
+            case .click, .secondaryClick, .dragBegan:
+                pointerPressID += 1
+                checkedPress = pointerPressID
+                msg["feedbackID"] = pointerPressID
+            case .dragEnded:
+                pointerPresses = pointerPresses.filter { if case .dragBegan = $0.value { return false }; return true }
+            default: break
+            }
+        } else if let session = pointerModel.session {
+            let expected: LocalPointerModel.Expectation?
+            if let atVideo { expected = pointerModel.expectation(atVideoX: atVideo.x, y: atVideo.y) }   // no fallback
+            else { expected = pointerModel.expectation(now: pointerNow) }
+            switch command {
+            case .click, .secondaryClick, .dragBegan:
+                // Not predicting yet (geometry/state pending) or suspended
+                // behind stalled acknowledgements: nothing to confirm against.
+                guard let expected else { showKeyboardError(PointerNoticeCopy.waiting); return }
+                pointerPressID += 1; checkedPress = pointerPressID
+                msg["n"] = session; msg["pid"] = pointerPressID
+                msg["ex"] = expected.x; msg["ey"] = expected.y; msg["g"] = expected.epoch
+            case .dragEnded:
+                // Always sent. A hold confirmation arriving after this is ignored.
+                pointerPresses = pointerPresses.filter { if case .dragBegan = $0.value { return false }; return true }
+                msg["n"] = session
+                if let expected { msg["ex"] = expected.x; msg["ey"] = expected.y; msg["g"] = expected.epoch }
+            default: break
+            }
+        }
         if let offset = clockOffsetMs { msg["t"] = nowMs+offset }
         let now = ProcessInfo.processInfo.systemUptime
         if case .move = command,macSupportsShortcutGestures,now-lastProbe >= 0.5 {
             lastProbe = now;probeSequence += 1;probeStart = (probeSequence,now);msg["probe"] = probeSequence
         }
         let accepted = sendControl(msg)
+        if case .dragBegan = command, accepted { keyboardPresentation.setPointerPress(.trackpad, down: true) }
+        if case .dragEnded = command, keyboardPresentation.pointerHeld {
+            keyboardPresentation.setPointerPress(.trackpad, down: false)
+        }
+        if let move = pointerMove {
+            if !accepted, let session = pointerModel.session { pointerModel.discarded(from: move.q, through: move.q, session: session) }
+            publishPointer(localTrackpadMove: accepted)
+        }
+        if let pid = checkedPress {
+            // Feedback waits for the Mac's confirmation that it posted the press.
+            if accepted {
+                pointerPresses[pid] = command
+                if pointerPresses.count > 32, let oldest = pointerPresses.keys.min() { pointerPresses.removeValue(forKey: oldest) }
+            }
+            return
+        }
         if let feedback = feedbackState.trackpad(command,accepted:accepted) { inputFeedback?(feedback) }
     }
 
@@ -1782,6 +2294,7 @@ final class StreamReceiver: ObservableObject {
                 Log.info("Input send failed or stalled; retiring the connection rather than replaying buffered input")
                 conn?.cancel()
             })
+            outbox.onDiscard = { [weak self] object in self?.pointerMovesDiscarded(object) }
             controlOutboxes[id] = (conn, outbox)
         }
         controlOutboxLock.unlock()
@@ -1839,7 +2352,9 @@ final class StreamReceiver: ObservableObject {
             guard buffer.distance(from: cursor, to: buffer.endIndex) >= 4 + len else { break }
             let start = buffer.index(cursor, offsetBy: 4)
             let end = buffer.index(start, offsetBy: len)
-            handleAnnexB(Data(buffer[start..<end]))
+            if !(pairedRemoteMode == .trackpad && connection === pairedConnection) || (len > 0 && buffer[start] == 0x7B) {
+                handleAnnexB(Data(buffer[start..<end]))
+            }
             cursor = end
         }
         buffer.removeSubrange(buffer.startIndex..<cursor)
@@ -2196,6 +2711,7 @@ final class StreamReceiver: ObservableObject {
                     "inputQueuePeak": inputQueues.map(\.peakPending).max() ?? 0,
                     "inputQueueNow": inputQueues.map(\.pendingNow).reduce(0,+),
                     "inputQueueP95Ms": (inputQueues.map(\.waitP95Ms).max() ?? 0).rounded(),
+                    "inputQueueMaxMs": (inputQueues.map(\.maxWaitMs).max() ?? 0).rounded(),
                     "inputEnqueued": inputQueues.map(\.enqueued).reduce(0,+),
                     "inputWrites": inputQueues.map(\.writes).reduce(0,+),
                     "inputMaxStep": (inputQueues.map(\.maxMoveStep).max() ?? 0).rounded(),
@@ -2224,6 +2740,10 @@ final class StreamReceiver: ObservableObject {
             DispatchQueue.main.async {
                 self.fps = fps
                 self.perf = stats
+                #if os(iOS)
+                // The home screen shows the last measured session throughput.
+                if stats.mbps > 0 { UserDefaults.standard.set(stats.mbps, forKey: PhoneHomeSnapshot.throughputKey) }
+                #endif
             }
         }
     }
@@ -2430,6 +2950,11 @@ final class StreamReceiver: ObservableObject {
     /// `deliberate` marks a close this side chose (sleep, quit): never an unplug.
     private func setConnected(_ value: Bool, deliberate: Bool = false) {
         if !value {
+            #if os(iOS)
+            phoneAudio.reset()
+            phoneClipboardConsent = nil
+            #endif
+            endPointerSession()
             let hadFrames = framesOnConnection > 0
             framesOnConnection = 0
             updateSwitch { indicator, now in
@@ -2439,11 +2964,13 @@ final class StreamReceiver: ObservableObject {
         DispatchQueue.main.async {
             self.connected = value
             if !value {
+                self.trackpadOnlySessionID = nil
+                self.pointerPresses.removeAll()
                 self.macProtocolVersion = WireProtocol.assumedWhenAbsent
                 self.macSupportsTrackpad = false
                 self.macSupportsShortcutGestures = false;self.pendingGestureID = nil;self.probeStart = nil
                 self.feedbackState.reset();self.timingSamples.removeAll();self.trackpadTimingSummary = "No input timing samples yet"
-                self.resetPhoneKeyboardSession(); self.resetPhoneArrangementSession()
+                self.resetPhoneKeyboardSession(); self.resetPhoneArrangementSession(); self.resetDisplayViewSession()
             }
         }
         if !value { setStatus("Ready to connect") }

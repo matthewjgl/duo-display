@@ -1,3 +1,4 @@
+import argparse
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -10,6 +11,18 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 class FeedChecks(unittest.TestCase):
+    def test_public_relay_accepts_exact_secure_route(self):
+        for url in ('wss://relay.example.com/v1/relay', 'wss://relay.example.com:443/v1/relay'):
+            self.assertEqual(release.remote_relay_url(url), url)
+
+    def test_public_relay_rejects_insecure_or_ambiguous_routes(self):
+        for url in ('', 'wss://localhost/v1/relay', 'wss://host.local/v1/relay', 'wss://127.0.0.1/v1/relay',
+                    'ws://relay.example.com/v1/relay', 'wss://relay.example.com:47801/v1/relay',
+                    'wss://relay.example.com/v1/relay?other=1', 'wss://a@relay.example.com/v1/relay',
+                    'wss://relay.example.com/v1/relay#', 'wss://relay.example.com/wrong'):
+            with self.subTest(url=url), self.assertRaises(argparse.ArgumentTypeError):
+                release.remote_relay_url(url)
+
     def test_finder_cleanup_preserves_contents_and_other_attributes(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / 'Example.app'

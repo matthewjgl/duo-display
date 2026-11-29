@@ -33,6 +33,13 @@ final class MetalVideoRenderer {
     private let renderQueue = DispatchQueue(label: "metal.render", qos: .userInteractive)
     private let lock = NSLock()
     private var pendingFrame: (buffer: CVPixelBuffer, captureMs: Double?)?
+    private var drawnFrame: CVPixelBuffer?
+
+    /// The newest decoded frame at stream resolution, for a still capture.
+    var latestFrame: CVPixelBuffer? {
+        lock.lock(); defer { lock.unlock() }
+        return pendingFrame?.buffer ?? drawnFrame
+    }
 
     /// presentedTime (CACurrentMediaTime base) + the capture timestamp that
     /// was threaded through render(_:captureMs:).
@@ -127,6 +134,8 @@ final class MetalVideoRenderer {
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
+        // A drawable from the previous stream format can outlive a viewport change.
+        metalLayer.contentsGravity = .resizeAspectFill
         metalLayer.isOpaque = true
         // Drawable depth. Upstream measured 3 drawables best (photon p50
         // ~58ms) and 2 WORSE (~88ms, background presents slip transactions)
@@ -159,6 +168,7 @@ final class MetalVideoRenderer {
         lock.lock()
         let frame = pendingFrame
         pendingFrame = nil
+        if let frame { drawnFrame = frame.buffer }
         lock.unlock()
         guard let frame else { return }
         draw(frame.buffer, captureMs: frame.captureMs)

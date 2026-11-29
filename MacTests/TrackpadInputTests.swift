@@ -52,6 +52,18 @@ final class TrackpadInputTests: XCTestCase {
         XCTAssertEqual(events.last?.getIntegerValueField(.mouseEventDeltaX),-97,"Clipped edge movement, not the requested off-screen delta")
         input.releaseAll()
         XCTAssertEqual(events.last?.type,.leftMouseUp)
+        let drag = events.suffix(4)
+        XCTAssertEqual(drag.map(\.type), [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+        let number = drag.first?.getIntegerValueField(.mouseEventNumber) ?? 0
+        XCTAssertGreaterThan(number, 0)
+        XCTAssertEqual(drag.map { $0.getIntegerValueField(.mouseEventNumber) }, Array(repeating: number, count: 4))
+        input.handleTrackpad(action:"click", count: 2)
+        let click = events.suffix(2)
+        XCTAssertEqual(click.map(\.type), [.leftMouseDown, .leftMouseUp])
+        let clickNumber = click.first?.getIntegerValueField(.mouseEventNumber) ?? 0
+        XCTAssertGreaterThan(clickNumber, number)
+        XCTAssertEqual(click.map { $0.getIntegerValueField(.mouseEventNumber) }, [clickNumber, clickNumber])
+        XCTAssertEqual(click.map { $0.getIntegerValueField(.mouseEventClickState) }, [2, 2])
     }
 
     func testReversalsWithCoalescedReadbackNeverAcknowledgeFutureMovement() {
@@ -149,6 +161,63 @@ final class TrackpadInputTests: XCTestCase {
         XCTAssertEqual(g.cancel(), [.dragEnded])
         XCTAssertEqual(g.cancel(), [])
     }
+
+    func testHoldDeadlineDoesNotSlideWithFingerJitter() {
+        var gesture = TrackpadGestureState()
+        let startedAt = 1.0
+        let deadline = startedAt + TrackpadGestureState.holdDelay
+        XCTAssertEqual(gesture.update(points: [.zero], time: startedAt), [])
+
+        for sample in 1...4 {
+            let time = startedAt + Double(sample) * 0.09
+            XCTAssertEqual(gesture.update(points: [CGPoint(x: sample % 2 + 1, y: 0)], time: time), [])
+            XCTAssertEqual(gesture.holdDeadline, deadline)
+            XCTAssertEqual(gesture.advance(time: time), [])
+        }
+        XCTAssertEqual(gesture.advance(time: deadline), [.dragBegan])
+        XCTAssertNil(gesture.holdDeadline)
+        XCTAssertEqual(gesture.advance(time: deadline + 0.01), [])
+        XCTAssertEqual(gesture.update(points: [CGPoint(x: 11, y: 0)], time: deadline + 0.02), [.move(10, 0)])
+        XCTAssertEqual(gesture.update(points: [], time: deadline + 0.1), [.dragEnded])
+        XCTAssertEqual(gesture.cancel(), [])
+    }
+
+    func testMovingBeforeHoldDeadlineDoesNotStartOrEndDrag() {
+        var gesture = TrackpadGestureState()
+        _ = gesture.update(points: [.zero], time: 1)
+        XCTAssertEqual(gesture.update(points: [CGPoint(x: 8, y: 0)], time: 1.3), [.move(8, 0)])
+        XCTAssertNil(gesture.holdDeadline)
+        XCTAssertEqual(gesture.advance(time: 1.5), [])
+        XCTAssertEqual(gesture.update(points: [], time: 1.6), [])
+    }
+
+    func testSecondFingerCancelsPendingHold() {
+        var gesture = TrackpadGestureState()
+        _ = gesture.update(points: [.zero], time: 1)
+        XCTAssertEqual(gesture.update(points: [.zero, CGPoint(x: 20, y: 0)], time: 1.35), [])
+        XCTAssertNil(gesture.holdDeadline)
+        XCTAssertEqual(gesture.advance(time: 1.5), [])
+        XCTAssertEqual(gesture.update(points: [], time: 1.6), [])
+    }
+
+    func testInterruptedContactsStayBlockedAcrossRepeatedResets() {
+        var contactGate = PointerContactGate()
+        var gesture = TrackpadGestureState()
+        _ = gesture.update(points: [.zero], time: 1)
+        XCTAssertEqual(gesture.advance(time: 1.5), [.dragBegan])
+
+        contactGate.cancel(contactsAreDown: gesture.contactCount > 0)
+        XCTAssertEqual(gesture.cancel(), [.dragEnded])
+        contactGate.cancel(contactsAreDown: gesture.contactCount > 0)
+        contactGate.observeLift(contactsAreDown: true)
+        XCTAssertTrue(contactGate.waitingForLift)
+        XCTAssertEqual(gesture.advance(time: 2.5), [])
+        contactGate.observeLift(contactsAreDown: false)
+        XCTAssertFalse(contactGate.waitingForLift)
+        _ = gesture.update(points: [.zero], time: 3)
+        XCTAssertEqual(gesture.update(points: [], time: 3.1), [.click(1)])
+    }
+
     func testTwoFingerScrollCannotTurnIntoClickOrPointer() {
         var g = TrackpadGestureState()
         let a = CGPoint(x: 0, y: 0), b = CGPoint(x: 20, y: 0)
@@ -225,11 +294,53 @@ final class TrackpadInputTests: XCTestCase {
         input.handleTouch(phase:"began",x:0.25,y:0.5)
         XCTAssertEqual(events.last?.type,.leftMouseDown)
         XCTAssertEqual(events.last?.location,CGPoint(x:bounds.minX+bounds.width*0.25,y:bounds.minY+bounds.height*0.5))
+        input.handleTouch(phase:"moved",x:0.4,y:0.55)
+        XCTAssertEqual(events.last?.type,.leftMouseDragged)
         input.handleTouch(phase:"cancelled",x:0.25,y:0.5)
         XCTAssertEqual(events.last?.type,.leftMouseUp)
         XCTAssertEqual(events.last?.getIntegerValueField(.mouseEventClickState),0)
+        let number = events.first?.getIntegerValueField(.mouseEventNumber) ?? 0
+        XCTAssertGreaterThan(number, 0)
+        XCTAssertEqual(events.map { $0.getIntegerValueField(.mouseEventNumber) }, [number, number, number])
         input.handleTrackpad(action:"click",count:2)
         XCTAssertEqual(events.last?.getIntegerValueField(.mouseEventClickState),2)
     }
 
+    private func pair(_ center: CGPoint, spread: Double) -> [CGPoint] {
+        [CGPoint(x: center.x - spread / 2, y: center.y), CGPoint(x: center.x + spread / 2, y: center.y)]
+    }
+    func testTwoFingerDragWithWobblingSpreadScrollsAndNeverZooms() {
+        var intent = TwoFingerIntent(), gesture = TrackpadGestureState()
+        var kinds: [TwoFingerIntent.Kind] = [], scrolled = CGPoint.zero
+        for step in 0...25 {
+            let points = pair(CGPoint(x: 200, y: 400 - Double(step) * 8), spread: 80 + 15 * sin(Double(step) * 1.3))
+            kinds.append(intent.update(points: points))
+            for case .scroll(let dx, let dy) in gesture.update(points: points, time: Double(step) / 120) {
+                scrolled.x += dx; scrolled.y += dy
+            }
+        }
+        XCTAssertEqual(kinds.last, .scroll)
+        XCTAssertFalse(kinds.contains(.zoom))
+        XCTAssertEqual(scrolled.x, 0, accuracy: 0.0001)
+        XCTAssertEqual(scrolled.y, -200, accuracy: 0.0001)
+    }
+    func testDeliberatePinchIsZoom() {
+        var intent = TwoFingerIntent(), kind = TwoFingerIntent.Kind.undecided
+        for step in 0...30 {
+            kind = intent.update(points: pair(CGPoint(x: 200 + Double(step) * 0.3, y: 400), spread: 80 + Double(step) * 4))
+        }
+        XCTAssertEqual(kind, .zoom)
+    }
+    func testTwoFingerIntentStaysDecidedUntilAllFingersLift() {
+        var intent = TwoFingerIntent()
+        _ = intent.update(points: pair(CGPoint(x: 200, y: 400), spread: 80))
+        XCTAssertEqual(intent.update(points: pair(CGPoint(x: 200, y: 380), spread: 80)), .scroll)
+        XCTAssertEqual(intent.update(points: pair(CGPoint(x: 200, y: 380), spread: 240)), .scroll)
+        XCTAssertEqual(intent.update(points: [CGPoint(x: 200, y: 380)]), .scroll)
+        XCTAssertEqual(intent.update(points: []), .undecided)
+        _ = intent.update(points: pair(CGPoint(x: 200, y: 400), spread: 80))
+        XCTAssertEqual(intent.update(points: pair(CGPoint(x: 200, y: 400), spread: 200)), .zoom)
+        XCTAssertEqual(intent.update(points: pair(CGPoint(x: 200, y: 200), spread: 200)), .zoom)
+        XCTAssertEqual(intent.update(points: []), .undecided)
+    }
 }

@@ -51,10 +51,15 @@ final class InputControlOutbox {
     }
     private let lock = NSLock()
     private var pending: [Item] = []
+    private var discarded: [[String: Any]] = []   // lock; reported after unlocking
     private var writing = false, invalid = false
     private let clock: () -> Double
     private let write: (Data, @escaping (Bool) -> Void) -> Void
     private let failure: () -> Void
+    /// Called (outside the lock) with each relative move discarded before it
+    /// was written: stale or overflow shedding. The phone's local pointer stops
+    /// showing movement the Mac will never receive.
+    var onDiscard: (([String: Any]) -> Void)?
     init(clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
          write: @escaping (Data, @escaping (Bool) -> Void) -> Void,
          failure: @escaping () -> Void) {
@@ -68,20 +73,42 @@ final class InputControlOutbox {
         guard !invalid else { lock.unlock(); return false }
         let now = clock()
         metrics.enqueued += 1
-        if completion == nil, let last = pending.last, last.completion == nil,
+        var position = positionForInput(object)
+        if completion == nil, let last = pending.prefix(position).last, last.completion == nil,
            now-last.created <= 0.025, let combined = Self.merging(last.object, object) {
-            pending[pending.count-1].object = combined
+            pending[position-1].object = combined
             metrics.merged += 1
         } else {
-            if pending.count >= Self.capacity { compact() }
+            if pending.count >= Self.capacity { compact(); position = positionForInput(object) }
             guard pending.count < Self.capacity else {
                 // Only ordering-critical barriers remain: the link is genuinely stuck.
                 invalid = true; pending.removeAll(); lock.unlock(); failure(); return false
             }
-            pending.append(Item(object: object, created: now, completion: completion))
+            pending.insert(Item(object: object, created: now, completion: completion), at: position)
             metrics.peakPending = max(metrics.peakPending,pending.count)
         }
-        lock.unlock(); pump(); return true
+        lock.unlock(); reportDiscarded(); pump(); return true
+    }
+
+    /// An unsent statistics sample can wait behind input, but a click or key
+    /// must never pass another input command or an in-flight write.
+    private func positionForInput(_ object: [String: Any]) -> Int {
+        switch object["type"] as? String {
+        case "touch", "trackpad", "scroll", "keyboardInput", "inputReset", "pencil":
+            var i = pending.count
+            while i > 0, pending[i - 1].completion == nil {
+                let type = pending[i - 1].object["type"] as? String
+                guard type == "live" || type == "stats" else { break }
+                i -= 1
+            }
+            return i
+        default: return pending.count
+        }
+    }
+    private func reportDiscarded() {
+        lock.lock(); let items = discarded; discarded.removeAll(); lock.unlock()
+        guard let onDiscard else { return }
+        for object in items where object["type"] as? String == "trackpad" { onDiscard(object) }
     }
     static let capacity = 128
     /// Called with the lock held when the backlog is full. A stalled socket must
@@ -101,7 +128,7 @@ final class InputControlOutbox {
         pending = compacted
         while pending.count >= Self.capacity,
               let index = pending.firstIndex(where: { $0.completion == nil && Self.isDisposable($0.object) }) {
-            pending.remove(at: index)
+            discarded.append(pending.remove(at: index).object)
             metrics.overflowDropped += 1
         }
     }
@@ -158,7 +185,12 @@ final class InputControlOutbox {
               let x = first["dx"] as? Double, let y = first["dy"] as? Double,
               let dx = second["dx"] as? Double, let dy = second["dy"] as? Double,
               x.isFinite, y.isFinite, dx.isFinite, dy.isFinite,
-              x*dx >= 0, y*dy >= 0, abs(x+dx) <= 2048, abs(y+dy) <= 2048 else { return nil }
+              x*dx >= 0, y*dy >= 0, abs(x+dx) <= 2048, abs(y+dy) <= 2048,
+              // Phone-rendered pointer: sequenced moves are never summed. Nearest-
+              // display clipping is not associative across irregular layouts, so a
+              // merged move can land where the phone's (per-move) prediction did
+              // not. Each is written as sent, or shed and reported, never combined.
+              first["q"] == nil, second["q"] == nil, first["n"] == nil, second["n"] == nil else { return nil }
         var merged = first
         merged["dx"] = x+dx; merged["dy"] = y+dy
         // Retain the oldest timestamp: new motion cannot rejuvenate stale input.
@@ -169,10 +201,10 @@ final class InputControlOutbox {
         guard !writing, !invalid else { lock.unlock(); return }
         while let first = pending.first, first.object["type"] as? String == "trackpad",
               first.object["action"] as? String == "move", clock()-first.created > 0.25 {
-            pending.removeFirst() // Never replay a local backlog of old movement.
+            discarded.append(pending.removeFirst().object) // Never replay a local backlog of old movement.
             metrics.staleDropped += 1
         }
-        guard !pending.isEmpty else { lock.unlock(); return }
+        guard !pending.isEmpty else { lock.unlock(); reportDiscarded(); return }
         let item = pending.removeFirst()
         let wait = max(0,clock()-item.created)
         waitSamples.append(wait)
@@ -182,9 +214,10 @@ final class InputControlOutbox {
         if item.object["type"] as? String == "trackpad", item.object["action"] as? String == "move",
            let dx = item.object["dx"] as? Double, let dy = item.object["dy"] as? Double,
            dx.isFinite, dy.isFinite { metrics.maxMoveStep = max(metrics.maxMoveStep,hypot(dx,dy)) }
-        guard let payload = try? JSONSerialization.data(withJSONObject: item.object) else { lock.unlock(); return }
+        guard let payload = try? JSONSerialization.data(withJSONObject: item.object) else { lock.unlock(); reportDiscarded(); return }
         writing = true
         lock.unlock()
+        reportDiscarded()
         var length = UInt32(payload.count).bigEndian
         var frame = Data(bytes: &length, count: 4); frame.append(payload)
         write(frame) { [self] succeeded in
@@ -214,6 +247,41 @@ enum TrackpadCommand: Equatable {
     case swipe(Int, TrackpadSwipeDirection)
 }
 
+/// A cancelled contact cannot begin another gesture until the last finger lifts.
+struct PointerContactGate {
+    private(set) var waitingForLift = false
+
+    mutating func cancel(contactsAreDown: Bool) {
+        waitingForLift = waitingForLift || contactsAreDown
+    }
+
+    mutating func observeLift(contactsAreDown: Bool) {
+        if !contactsAreDown { waitingForLift = false }
+    }
+}
+
+/// Decides once per two-finger contact whether it scrolls or zooms. A scroll's
+/// finger spread wobbles enough to begin UIKit's pinch, so only a decisive spread
+/// change against the centroid's travel is a zoom. Locked until every finger lifts.
+struct TwoFingerIntent {
+    enum Kind { case undecided, scroll, zoom }
+    private(set) var kind = Kind.undecided
+    private var start: (center: CGPoint, spread: Double)?
+    mutating func update(points: [CGPoint]) -> Kind {
+        if points.isEmpty { self = Self() }
+        guard kind == .undecided else { return kind }
+        guard points.count == 2 else { start = nil; return kind }
+        let center = CGPoint(x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2)
+        let spread = hypot(points[0].x - points[1].x, points[0].y - points[1].y)
+        guard let start else { self.start = (center, spread); return kind }
+        let travel = hypot(center.x - start.center.x, center.y - start.center.y)
+        let change = abs(spread - start.spread)
+        if change >= 28 && change > travel * 1.5 { kind = .zoom }
+        else if travel >= 10 && travel >= change { kind = .scroll }
+        return kind
+    }
+}
+
 /// Pure gesture arbitration. Contact coordinates are UIKit points in the current
 /// orientation, never normalized video coordinates. A lift has no pointer effect.
 struct TrackpadGestureState {
@@ -234,8 +302,13 @@ struct TrackpadGestureState {
     private(set) var contactCount = 0
     static let holdDelay = 0.4
 
+    var holdDeadline: Double? {
+        guard phase == .single, !moved, !held else { return nil }
+        return beganAt + Self.holdDelay
+    }
+
     mutating func advance(time: Double) -> [TrackpadCommand] {
-        guard phase == .single, !moved, !held, time - beganAt >= Self.holdDelay else { return [] }
+        guard let holdDeadline, time >= holdDeadline else { return [] }
         held = true; previousTap = nil
         return [.dragBegan]
     }
@@ -319,6 +392,9 @@ struct TrackpadGestureState {
             phase = .single; began = point; last = point; beganAt = time; moved = false; held = false
             return []
         }
+        // A movement sample may be delivered before the scheduled hold callback.
+        // If the hold is due, send mouse-down before sending that movement.
+        commands += advance(time: time)
         let reference = !moved && !held ? began : last
         let dx = point.x - reference.x, dy = point.y - reference.y
         if hypot(point.x - began.x, point.y - began.y) > 4 { moved = true; previousTap = nil }
@@ -452,13 +528,31 @@ struct RelativePointerLedger {
     private var metrics = Metrics()
     private var observed:CGPoint?
     private var recentTargets:[(point:CGPoint,time:Double)] = []
-    mutating func reset() { observed = nil; recentTargets.removeAll() }
+    /// A deliberate pointer warp (manual display pick). Until the system
+    /// readback reports the warped point, a stale readback of the pre-warp
+    /// location must not be mistaken for physical movement and snap back.
+    private var warp:(from:CGPoint,to:CGPoint,until:Double)?
+    static let warpReadbackWindow = 0.5
+    mutating func reset() { observed = nil; recentTargets.removeAll(); warp = nil }
+    /// Record a warp from `from` (the readback just before) to `to`.
+    mutating func warped(from:CGPoint,to:CGPoint,now:Double) {
+        recentTargets = [(to,now)]; observed = from
+        warp = (from,to,now+Self.warpReadbackWindow)
+    }
     mutating func metricsSnapshot(reset:Bool = false) -> Metrics {
         let result = metrics
         if reset { metrics = Metrics() }
         return result
     }
     mutating func base(observation:CGPoint,now:Double) -> CGPoint {
+        if let pending = warp {
+            func near(_ a:CGPoint,_ b:CGPoint) -> Bool { hypot(a.x-b.x,a.y-b.y) < 0.5 }
+            if now <= pending.until && near(observation,pending.from) && !near(pending.from,pending.to) {
+                return recentTargets.last?.point ?? pending.to       // stale readback: keep the warp
+            }
+            // Caught up, expired, or the user moved the pointer: physical wins.
+            warp = nil
+        }
         let beforeExpiry = recentTargets.count
         recentTargets.removeAll { now-$0.time > 0.15 }
         metrics.expiredTargets += beforeExpiry-recentTargets.count
@@ -497,6 +591,8 @@ enum PhoneHapticPolicy {
     static func intensity(_ level:PhoneHapticLevel) -> Double? {
         switch level { case .off:return nil;case .light:return 0.45;case .standard:return 0.75;case .strong:return 1 }
     }
+    /// Keys are pressed far more often than clicks: a lighter tick, still off when Off.
+    static func keyIntensity(_ level:PhoneHapticLevel) -> Double? { intensity(level).map { $0 * 0.6 } }
 }
 struct PhoneInputFeedbackState {
     private var held = false
@@ -536,4 +632,43 @@ struct PointerTypingIntent {
         start = nil;return tap
     }
     mutating func cancel() { start = nil;moved = false }
+}
+
+/// Aggregate dispatch delay, not network latency. At most one marker may wait
+/// on the measured queue, so a stall cannot create a diagnostic queue backlog.
+/// The timer/clock/enqueue are independent of the measured serial queue.
+final class InputQueueDelayProbe: @unchecked Sendable {
+    struct Metrics { var samples = 0; var maximumMs = 0.0; var over16Ms = 0 }
+    private let lock = NSLock()
+    private var pending: UUID?
+    private var metrics = Metrics()
+    private let clock: () -> Double
+    init(clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) { self.clock = clock }
+    func sample(enqueue: (@escaping () -> Void) -> Void) {
+        lock.lock()
+        guard pending == nil else { lock.unlock(); return }
+        let token = UUID(), start = clock()
+        pending = token; lock.unlock()
+        enqueue { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); defer { self.lock.unlock() }
+            guard self.pending == token else { return }
+            self.pending = nil
+            let delay = max(0,(self.clock()-start)*1000)
+            guard delay.isFinite else { return }
+            self.metrics.samples += 1
+            self.metrics.maximumMs = max(self.metrics.maximumMs,delay)
+            if delay > 16 { self.metrics.over16Ms += 1 }
+        }
+    }
+    func snapshot(reset: Bool = false) -> Metrics {
+        lock.lock(); defer { lock.unlock() }
+        let result = metrics
+        if reset { metrics = Metrics() }
+        return result
+    }
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        pending = nil; metrics = Metrics()
+    }
 }

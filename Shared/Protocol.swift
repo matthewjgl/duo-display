@@ -11,8 +11,10 @@ import Foundation
 /// protocol 1 — that's every install in the field that predates the handshake.
 enum WireProtocol {
     /// The protocol version this build speaks.
-    static let version = 7
+    static let version = 8
     static let gestureWireVersion = 7
+    /// Display viewing: `displayViews` (Mac -> phone) and `displayView` (phone -> Mac).
+    static let displayViewWireVersion = 8
 
     /// Protocol version that introduced Apple Pencil / proximity wire messages.
     /// Peers below this get pencil input as legacy `touch` events.
@@ -43,6 +45,7 @@ enum WireMessage {
     static let live = "live"                        // receiver -> Mac: ~1 Hz latency + FPS (PROTOCOL.md 6.1)
     static let transportSwitch = "transportSwitch"  // Mac -> receiver: moving to USB/Wi-Fi now (PROTOCOL.md 6.8)
     static let sessionEnd = "sessionEnd"            // Mac -> receiver: deliberate end, no switch coming (PROTOCOL.md 6.8)
+    static let macAction = "macAction"              // receiver -> Mac: Mission Control or Lock (PROTOCOL.md 6.11)
 }
 
 /// Live latency + frame rate as measured ON THE RECEIVER and reported to the
@@ -127,6 +130,49 @@ struct LiveStats: Equatable {
 /// wire says what, each receiver platform decides how.
 enum PowerAction: String, CaseIterable {
     case shutdown
+}
+
+/// A Mac system action the receiver may ask for (PROTOCOL.md 6.11). A closed
+/// allowlist: anything else on the wire parses to nil and is ignored.
+enum MacAction: String, CaseIterable {
+    case missionControl
+    case lock
+
+    /// `welcome.macActions`: the actions this Mac performs on this session.
+    static let welcomeKey = "macActions"
+
+    init?(_ obj: [String: Any]) {
+        guard obj["type"] as? String == WireMessage.macAction,
+              let raw = obj["action"] as? String, let action = Self(rawValue: raw) else { return nil }
+        self = action
+    }
+
+    var message: [String: Any] { ["type": WireMessage.macAction, "action": rawValue] }
+
+    /// The welcome fragment (leading comma included). Offered only where
+    /// relative input is already authorized; empty otherwise.
+    static func welcomeField(authorized: Bool) -> String {
+        guard authorized else { return "" }
+        return ",\"\(welcomeKey)\":[" + allCases.map { "\"\($0.rawValue)\"" }.joined(separator: ",") + "]"
+    }
+
+    /// What a welcome offers. A Mac that predates the list offers nothing.
+    static func offered(by welcome: [String: Any]) -> Set<MacAction> {
+        Set((welcome[welcomeKey] as? [Any] ?? []).compactMap { ($0 as? String).flatMap(Self.init(rawValue:)) })
+    }
+}
+
+/// The Mac's gate for `macAction`: authorized relative input only, at most
+/// one action per second. Unknown or malformed requests never count.
+struct MacActionAdmission {
+    static let interval: Double = 1
+    private var last = -Double.infinity
+
+    mutating func admit(_ obj: [String: Any], authorized: Bool, now: Double) -> MacAction? {
+        guard authorized, now.isFinite, now - last >= Self.interval, let action = MacAction(obj) else { return nil }
+        last = now
+        return action
+    }
 }
 
 /// One receiver-supported operating envelope. Every non-nil limit in an

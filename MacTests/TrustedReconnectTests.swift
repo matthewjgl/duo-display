@@ -16,6 +16,95 @@ private final class ReconnectVault {
 
 @MainActor
 final class TrustedReconnectTests: XCTestCase {
+    func testConnectIntentRefreshesMissingDiscoveryAndSurvivesNetworkRecovery() async throws {
+        let key=SymmetricKey(size:.bits256),mid=UUID().uuidString,pid=UUID().uuidString
+        let mac=client(mid,ReconnectVault([pid:key]),prefs())
+        let phone=client(pid,ReconnectVault([mid:key]),prefs()),r=receiver()
+        defer {mac.shutdown();phone.shutdown()}
+        phone.browse(receiver:r)
+        XCTAssertTrue(phone.connectPeer(mid),"Connect must retain the user's intent while refreshing discovery")
+        XCTAssertFalse(phone.connectPeer(mid),"Repeated taps cannot overlap discovery/connection attempts")
+        XCTAssertNil(phone.lastFailure)
+        phone.recoverAfterEnvironmentChange()
+        var requests=0
+        mac.serve(name:"Fresh discovery Mac") { _,_,_ in requests += 1;return "QA busy; retry later" }
+        let requested=try await eventually {requests == 1 && phone.lastFailure?.contains("QA busy") == true}
+        XCTAssertTrue(requested,phone.status)
+        XCTAssertEqual(requests,1)
+        XCTAssertFalse(phone.connecting);XCTAssertNil(phone.awaitingPairedMac)
+        await stop(r)
+    }
+    func testNearbyFallbackRunsOnceAfterDiscoveryExhaustsAndNeverAfterCancellation() async throws {
+        let key = SymmetricKey(size: .bits256), mid = UUID().uuidString, pid = UUID().uuidString
+        let phone = TrustedConnections(ownID: pid, lookup: { $0 == mid ? key : nil },
+                                       peers: { [mid] }, preferences: prefs(), requestTimeout: 0.25)
+        let r = receiver()
+        defer { phone.shutdown() }
+        phone.browse(receiver: r)
+        var fallbacks = 0
+        XCTAssertTrue(phone.connectPeer(mid, onNearbyUnavailable: { fallbacks += 1 }))
+        phone.cancel()
+        try await Task.sleep(nanoseconds: 850_000_000)
+        XCTAssertEqual(fallbacks, 0)
+
+        XCTAssertTrue(phone.connectPeer(mid, onNearbyUnavailable: { fallbacks += 1 }))
+        let reachedFallback = try await eventually { fallbacks > 0 }
+        XCTAssertTrue(reachedFallback)
+        XCTAssertEqual(fallbacks, 1)
+        XCTAssertNil(phone.awaitingPairedMac)
+        XCTAssertNil(phone.lastFailure)
+        await stop(r)
+    }
+
+    func testTransientRejectionIsBoundedAndCancelDuringBackoffStopsRetries() async throws {
+        let key=SymmetricKey(size:.bits256),mid=UUID().uuidString,pid=UUID().uuidString
+        let mac=client(mid,ReconnectVault([pid:key]),prefs()),phone=client(pid,ReconnectVault([mid:key]),prefs()),r=receiver()
+        defer {mac.shutdown();phone.shutdown()}
+        var requests=0
+        mac.serve(name:"Transient QA",retryableRejection:{$0 == TrustedConnections.receiverDiscoveryPending}) { _,_,_ in
+            requests += 1;return TrustedConnections.receiverDiscoveryPending
+        }
+        phone.browse(receiver:r);XCTAssertTrue(phone.connectPeer(mid))
+        let exhausted=try await eventually {requests == 3 && phone.lastFailure != nil}
+        XCTAssertTrue(exhausted,phone.status);XCTAssertFalse(phone.connecting);XCTAssertNil(phone.awaitingPairedMac)
+        XCTAssertTrue(phone.connectPeer(mid))
+        let retrying=try await eventually {requests == 4 && !phone.connecting && phone.awaitingPairedMac != nil}
+        XCTAssertTrue(retrying,phone.status)
+        phone.cancel()
+        try await Task.sleep(nanoseconds:800_000_000)
+        XCTAssertEqual(requests,4);XCTAssertNil(phone.lastFailure);XCTAssertNil(phone.awaitingPairedMac)
+        await stop(r)
+    }
+    func testRevocationDuringDiscoveryRetiresIntentWithoutAutomaticRePairing() async throws {
+        let key=SymmetricKey(size:.bits256),mid=UUID().uuidString,pid=UUID().uuidString
+        let phone=client(pid,ReconnectVault([mid:key]),prefs()),r=receiver()
+        defer {phone.shutdown()}
+        phone.browse(receiver:r);XCTAssertTrue(phone.connectPeer(mid))
+        phone.revoke(mid)
+        try await Task.sleep(nanoseconds:600_000_000)
+        XCTAssertNil(phone.awaitingPairedMac);XCTAssertFalse(phone.connecting)
+        XCTAssertTrue(phone.lastFailure?.contains("revoked") == true)
+        XCTAssertFalse(phone.connectPeer(mid),"Revoked keys cannot trigger a connection or name-based pairing")
+        await stop(r)
+    }
+    func testAcceptedRequestWithoutVideoIsNotResent() async throws {
+        let key=SymmetricKey(size:.bits256),mid=UUID().uuidString,pid=UUID().uuidString
+        let mac=client(mid,ReconnectVault([pid:key]),prefs())
+        let phone=TrustedConnections(ownID:pid,lookup:{$0 == mid ? key:nil},peers:{[mid]},preferences:prefs(),requestTimeout:1.5)
+        let r=receiver();defer {mac.shutdown();phone.shutdown()}
+        var requests=0
+        mac.serve(name:"Accepted no-video QA") { _,_,_ in requests += 1;return nil }
+        phone.browse(receiver:r)
+        let found = try await eventually { phone.result(for: mid) != nil }
+        XCTAssertTrue(found, phone.browserDiagnostic)
+        var fallbacks = 0
+        XCTAssertTrue(phone.connectPeer(mid, onNearbyUnavailable: { fallbacks += 1 }))
+        let failed=try await eventually {phone.lastFailure?.contains("did not start video") == true}
+        XCTAssertTrue(failed,phone.status);XCTAssertEqual(requests,1)
+        XCTAssertNil(phone.awaitingPairedMac);XCTAssertFalse(phone.connecting)
+        XCTAssertEqual(fallbacks, 0)
+        await stop(r)
+    }
     private func prefs() -> UserDefaults { UserDefaults(suiteName: "DuoReconnectTests." + UUID().uuidString)! }
     private func receiver() -> StreamReceiver { StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(), deviceKind: "iPhone", fallbackServiceName: "Trusted QA") }
     private func client(_ id: String, _ vault: ReconnectVault, _ defaults: UserDefaults) -> TrustedConnections {
@@ -45,12 +134,9 @@ final class TrustedReconnectTests: XCTestCase {
         let stale = try XCTUnwrap(phone.result(for:mid))
         mac.shutdown()
         let gone = try await eventually { phone.result(for:mid) == nil }; XCTAssertTrue(gone)
-        XCTAssertFalse(phone.connect(stale)); XCTAssertNotNil(phone.lastFailure)
-        XCTAssertFalse(phone.connectPeer(mid)); XCTAssertTrue(phone.lastFailure?.contains("no longer available") == true)
-        phone.clearFailure(); XCTAssertNil(phone.lastFailure)
+        XCTAssertTrue(phone.connect(stale)); XCTAssertNil(phone.lastFailure)
+        XCTAssertFalse(phone.connectPeer(mid),"No overlapping intent while refreshing")
         mac.serve(name:"Stale discovery Mac") { _,_,_ in requests += 1; return "Mac busy. Retry later." }
-        let returned = try await eventually { phone.canConnect(to:mid) }; XCTAssertTrue(returned)
-        XCTAssertTrue(phone.connectPeer(mid)); XCTAssertFalse(phone.connectPeer(mid))
         let rejected = try await eventually { !phone.connecting && phone.lastFailure?.contains("Mac busy") == true }; XCTAssertTrue(rejected)
         XCTAssertEqual(requests,1)
         phone.cancel(); XCTAssertFalse(phone.connecting)

@@ -17,6 +17,8 @@ import Foundation
 ///   Bridge). It may be routed through a switch, so it is not called "Direct".
 enum StreamTransport: String, Equatable {
     case usb, wifi, wired
+    /// Remote Control over the internet (relay or direct), always ECDHE-PSK TLS.
+    case remote
 
     /// From the receiver's internal label ("USB", "WiFi", "Cable").
     init?(receiverLabel: String) {
@@ -24,6 +26,7 @@ enum StreamTransport: String, Equatable {
         case "USB": self = .usb
         case "WiFi": self = .wifi
         case "Cable": self = .wired
+        case "Remote": self = .remote
         default: return nil
         }
     }
@@ -34,6 +37,7 @@ enum StreamTransport: String, Equatable {
         case .usb: return "USB"
         case .wifi: return "Wi-Fi"
         case .wired: return "Wired"
+        case .remote: return "Remote"
         }
     }
 
@@ -43,6 +47,7 @@ enum StreamTransport: String, Equatable {
         case .usb: return "USB Direct"
         case .wifi: return "Wi-Fi"
         case .wired: return "Wired network"
+        case .remote: return "Remote Control"
         }
     }
 
@@ -52,6 +57,7 @@ enum StreamTransport: String, Equatable {
         case .usb: return "cable.connector"
         case .wifi: return "wifi"
         case .wired: return "network"
+        case .remote: return "globe"
         }
     }
 }
@@ -339,6 +345,7 @@ struct ConnectionIndicator: Equatable {
         case .usb: return "USB"
         case .wifi: return "WiFi"
         case .wired: return "Cable"
+        case .remote: return "Remote"
         }
     }
 }

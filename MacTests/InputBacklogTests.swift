@@ -10,6 +10,21 @@ final class InputBacklogTests: XCTestCase {
         ["type": "touch", "phase": phase, "x": x, "y": 0.5]
     }
 
+    func testClicksAndKeysPassUnsentTelemetryAndPreserveInputOrder() throws {
+        var writes: [Data] = [], callbacks: [(Bool) -> Void] = []
+        let box = InputControlOutbox(write: { writes.append($0); callbacks.append($1) }, failure: { XCTFail() })
+        XCTAssertTrue(box.enqueue(["type": "hello"]))
+        XCTAssertTrue(box.enqueue(["type": "live"]))
+        XCTAssertTrue(box.enqueue(touch("began", 0.1)))
+        XCTAssertTrue(box.enqueue(["type": "stats"]))
+        XCTAssertTrue(box.enqueue(touch("ended", 0.9)))
+        XCTAssertTrue(box.enqueue(["type": "keyboardInput"]))
+        while !callbacks.isEmpty { callbacks.removeFirst()(true) }
+        let objects = try writes.map(decoded)
+        XCTAssertEqual(objects.compactMap { $0["type"] as? String }, ["hello", "touch", "touch", "keyboardInput", "live", "stats"])
+        XCTAssertEqual(objects.compactMap { $0["phase"] as? String }, ["began", "ended"])
+    }
+
     /// A held socket write while the clock advances past the merge window:
     /// every move is a separate pending item, which used to cancel the
     /// connection at 128 items during an ordinary Direct Touch drag.
@@ -140,5 +155,30 @@ extension InputBacklogTests {
         // An idle healthy writer must write immediately; metrics add no timer.
         box.enqueue(["type":"trackpad","action":"click"])
         XCTAssertEqual(writes.count,4)
+    }
+}
+
+final class InputQueueDelayProbeTests: XCTestCase {
+    func testBlockedQueueHasOneMarkerAndRetainsTailAcrossSnapshot() {
+        var now = 0.0, markers: [() -> Void] = []
+        let probe = InputQueueDelayProbe(clock:{now})
+        for _ in 0..<500 { probe.sample { markers.append($0) } }
+        XCTAssertEqual(markers.count,1)
+        XCTAssertEqual(probe.snapshot(reset:true).samples,0)
+        now = 0.125; markers.removeFirst()()
+        let stalled = probe.snapshot(reset:true)
+        XCTAssertEqual(stalled.samples,1); XCTAssertEqual(stalled.maximumMs,125,accuracy:0.001)
+        XCTAssertEqual(stalled.over16Ms,1)
+        probe.sample { markers.append($0) }; now += 0.001; markers.removeFirst()()
+        XCTAssertEqual(probe.snapshot().maximumMs,1,accuracy:0.001)
+        XCTAssertEqual(probe.snapshot().over16Ms,0)
+    }
+    func testRetiredMarkerCannotContaminateNewSession() {
+        var now = 0.0, markers: [() -> Void] = []
+        let probe = InputQueueDelayProbe(clock:{now})
+        probe.sample { markers.append($0) }; probe.invalidate()
+        probe.sample { markers.append($0) }; now = 0.005
+        markers.removeFirst()(); XCTAssertEqual(probe.snapshot().samples,0)
+        markers.removeFirst()(); XCTAssertEqual(probe.snapshot().samples,1)
     }
 }

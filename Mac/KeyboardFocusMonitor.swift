@@ -2,10 +2,22 @@ import AppKit
 import ApplicationServices
 import Carbon
 
+/// The system-wide focused-element query can fail (kAXErrorCannotComplete, Chrome
+/// frontmost on macOS 27) while the frontmost application's own element answers.
+enum KeyboardFocusLookup {
+    enum Path: String { case systemWide, application }
+    static func first<Element>(system: () -> Element?, application: () -> Element?) -> (element: Element, path: Path)? {
+        if let element = system() { return (element, .systemWide) }
+        return application().map { ($0, .application) }
+    }
+}
+
 /// Samples role/focus metadata only. Never reads AXValue, selected text, titles,
 /// clipboard, passwords or editor contents. Used only during an authenticated stream.
 final class KeyboardFocusMonitor {
     var streamBounds:CGRect?
+    /// Where the shown display sits in the video frame (letterbox); unit for the own display.
+    var streamMapping = DisplayViewMapping(displayID: 0)
     private var element: AXUIElement?
     private var pid: pid_t = 0
     private var token = UUID().uuidString
@@ -14,6 +26,8 @@ final class KeyboardFocusMonitor {
     private var intentUntil = 0.0
     private var clickPoint:CGPoint?
     private var clickEvidence = KeyboardClickEvidence()
+    private(set) var focusPath: KeyboardFocusLookup.Path?
+    private var loggedKind: KeyboardFocusReport.Kind?
     func cancelPhoneIntent() { clickPoint = nil;clickEvidence.reset() }
     func resetSession() { interaction = 0; settleUntil = 0; intentUntil = 0; token = UUID().uuidString; element = nil; pid = 0;clickPoint = nil;clickEvidence.reset() }
     func notePhoneClick(intent:Int,point:CGPoint? = nil) {
@@ -24,19 +38,25 @@ final class KeyboardFocusMonitor {
         guard !settledOnly || ProcessInfo.processInfo.systemUptime >= settleUntil else { return nil }
         let app = NSWorkspace.shared.frontmostApplication
         let currentPID = app?.processIdentifier ?? 0
+        focusPath = nil
         guard AXIsProcessTrusted() else {
             return report(.permissionRequired,pid:currentPID,element:nil)
         }
         guard currentPID > 0 else { return report(.unavailable,pid:currentPID,element:nil) }
         guard !IsSecureEventInputEnabled() else { return report(.secure,pid:currentPID,element:nil) }
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system,0.08)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system,kAXFocusedUIElementAttribute as CFString,&value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        func focusedElement(of owner: AXUIElement) -> AXUIElement? {
+            AXUIElementSetMessagingTimeout(owner,0.08)
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(owner,kAXFocusedUIElementAttribute as CFString,&value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return unsafeBitCast(value,to:AXUIElement.self)
+        }
+        guard let found = KeyboardFocusLookup.first(system: { focusedElement(of: AXUIElementCreateSystemWide()) },
+                                                    application: { focusedElement(of: AXUIElementCreateApplication(currentPID)) }) else {
             return report(.unavailable,pid:currentPID,element:nil)
         }
-        let focused = unsafeBitCast(value,to:AXUIElement.self)
+        let focused = found.element
+        focusPath = found.path
         var focusedPID: pid_t = 0
         guard AXUIElementGetPid(focused,&focusedPID) == .success, focusedPID == currentPID else { return report(.unavailable,pid:currentPID,element:nil) }
         AXUIElementSetMessagingTimeout(focused,0.08)
@@ -59,6 +79,10 @@ final class KeyboardFocusMonitor {
         return report(kind,pid:currentPID,element:focused)
     }
     private func report(_ kind: KeyboardFocusReport.Kind, pid: pid_t, element: AXUIElement?) -> KeyboardFocusReport {
+        if kind != loggedKind {
+            loggedKind = kind
+            Log.info("keyboard focus: \(kind.rawValue) via \(focusPath?.rawValue ?? "none")")
+        }
         let same = self.element == nil && element == nil || (self.element != nil && element != nil && CFEqual(self.element!,element!))
         if self.pid != pid || !same { token = UUID().uuidString; self.pid = pid; self.element = element }
         var hitMatches = false
@@ -86,11 +110,7 @@ final class KeyboardFocusMonitor {
                 var origin = CGPoint.zero,dimensions = CGSize.zero
                 if AXValueGetValue(unsafeBitCast(position,to:AXValue.self),.cgPoint,&origin),
                    AXValueGetValue(unsafeBitCast(size,to:AXValue.self),.cgSize,&dimensions) {
-                    let clipped = CGRect(origin:origin,size:dimensions).intersection(bounds)
-                    if !clipped.isNull,!clipped.isEmpty {
-                        region = CGRect(x:(clipped.minX-bounds.minX)/bounds.width,y:(clipped.minY-bounds.minY)/bounds.height,
-                                        width:clipped.width/bounds.width,height:clipped.height/bounds.height)
-                    }
+                    region = streamMapping.videoRegion(global:CGRect(origin:origin,size:dimensions),bounds:bounds)
                 }
             }
         }

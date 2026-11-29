@@ -14,7 +14,7 @@ struct PhoneUIPreviewHost:View {
         Color(.systemGroupedBackground).ignoresSafeArea()
             .overlay { Text("SideExtend UI preview\nNo live connection").multilineTextAlignment(.center).foregroundStyle(.secondary) }
             .sheet(isPresented:Binding(get:{showing && scene != "settings"},set:{showing = $0})) {
-                if scene == "welcome" { OnboardingView(onClose:{showing = false}) }
+                if scene == "welcome" { OnboardingView(onClose: { showing = false }, onScan: {}) }
                 else if scene == "pairing" { PhonePairingSheet(pairing:pairing) }
                 else if scene == "arrangement" { AdaptiveNavigation { PhoneArrangementView(receiver:receiver) } }
                 else { SettingsView(receiver:receiver,openKeyboard:{showing = false}) }

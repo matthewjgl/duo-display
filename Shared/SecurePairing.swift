@@ -103,7 +103,7 @@ enum PairingV2 {
 /// One challenge belongs to one connection and is consumed even on failure.
 /// A caller must discard it on disconnect and create a fresh instance on retry.
 struct PairingChallenge {
-    enum Purpose: String { case connect = "connect", stream = "stream" }
+    enum Purpose: String { case connect, stream, remoteStatus, remoteDesktop, remoteTrackpad, widgetSnapshotV1 }
     let nonce: Data
     let expiresAt: Date
     private(set) var consumed = false

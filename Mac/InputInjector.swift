@@ -25,10 +25,17 @@ private enum SystemClickMetrics {
 /// move = drag, finger up = button up — i.e. the phone acts as a touchscreen.
 final class InputInjector {
 
-    private let displayID: CGDirectDisplayID
+    /// Which display (and where inside the video frame) phone coordinates map
+    /// to. Changed in place on a view switch: the injector, and with it any
+    /// held button, survives the switch.
+    private var view: DisplayViewMapping
+    private var displayID: CGDirectDisplayID { view.displayID }
     private let displayBounds: (CGDirectDisplayID) -> CGRect
-    private var isDown = false
-    private var relativeDown = false
+    private var touchPressNumber: Int64?
+    private var trackpadPressNumber: Int64?
+    private var mouseEventNumber: Int64 = 0
+    private var isDown: Bool { touchPressNumber != nil }
+    private var relativeDown: Bool { trackpadPressNumber != nil }
     private var scrollRemainder = CGPoint.zero
     private var directScrollRemainder = CGPoint.zero
     private var pointerRemainder = CGPoint.zero
@@ -39,6 +46,10 @@ final class InputInjector {
     private let cursorProvider: () -> CGPoint
     private let displaysProvider: () -> [CGRect]
     private let postEvent: (CGEvent) -> Void
+    private let postPointerEvent: (CGEvent) -> Void
+    private let warpPointer: (CGPoint) -> Bool
+    private let physicalButtonHeld: () -> Bool
+    private let canControl: () -> Bool
     private var penDown = false
     // A real event source (vs nil) plus non-zero clickState on down/up: menu
     // tracking treats sourceless/zero-click synthetic clicks as malformed — menus
@@ -75,11 +86,72 @@ final class InputInjector {
          boundsProvider: @escaping (CGDirectDisplayID) -> CGRect = { CGDisplayBounds($0) },
          cursorProvider: @escaping () -> CGPoint = { CGEvent(source: nil)?.location ?? .zero },
          displaysProvider: @escaping () -> [CGRect] = InputInjector.activeDisplayBounds,
-         post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
-         pixelsWideProvider: @escaping (CGDirectDisplayID) -> Int = { CGDisplayPixelsWide($0) }) {
-        self.displayID = displayID; self.displayBounds = boundsProvider; self.cursorProvider = cursorProvider
+         post: ((CGEvent) -> Void)? = nil,
+         pixelsWideProvider: @escaping (CGDirectDisplayID) -> Int = { CGDisplayPixelsWide($0) },
+         warp: @escaping (CGPoint) -> Bool = InputInjector.systemWarp,
+         physicalButtonHeld: @escaping () -> Bool = InputInjector.systemButtonHeld,
+         canControl: @escaping () -> Bool = { InputInjector.hasInputControlPermission }) {
+        self.view = DisplayViewMapping(displayID: displayID); self.displayBounds = boundsProvider; self.cursorProvider = cursorProvider
+        self.warpPointer = warp; self.physicalButtonHeld = physicalButtonHeld; self.canControl = canControl
         self.displayPixelsWide = pixelsWideProvider
-        self.displaysProvider = displaysProvider; self.postEvent = post
+        self.displaysProvider = displaysProvider
+        self.postEvent = post ?? { $0.post(tap: .cghidEventTap) }
+        self.postPointerEvent = post ?? {
+            if #available(macOS 27.0, *) { $0.post(tap: .cgSessionEventTap) }
+            else { $0.post(tap: .cghidEventTap) }
+        }
+    }
+
+    /// Route absolute input (touch, pencil, direct scroll) to another display.
+    /// Deliberately does not release anything: an active drag continues.
+    func setView(_ mapping: DisplayViewMapping) {
+        inputLock.lock(); defer { inputLock.unlock() }
+        view = mapping
+    }
+    var currentView: DisplayViewMapping {
+        inputLock.lock(); defer { inputLock.unlock() }
+        return view
+    }
+    /// A finger or pencil is pressed on the viewed display: Follow Mouse must
+    /// not move the picture out from under it.
+    var absoluteContactActive: Bool {
+        inputLock.lock(); defer { inputLock.unlock() }
+        return isDown || penDown
+    }
+    /// Video-normalized point -> global desktop point on the viewed display.
+    func globalPoint(nx: Double, ny: Double) -> CGPoint {
+        inputLock.lock(); defer { inputLock.unlock() }
+        return screenPoint(nx: nx, ny: ny)
+    }
+
+    enum CenterResult: Equatable { case centered(CGPoint), permissionDenied, inputHeld, invalidTarget, failed }
+
+    /// Manual display pick: put the system pointer at the centre of `bounds`
+    /// (global logical coordinates). Public CGWarpMouseCursorPosition: no
+    /// click, no drag, no event that could move keyboard focus. Refuses while
+    /// any button this injector pressed, a pencil, or a physical button is held,
+    /// so a held drag is never teleported. The relative ledger is rebased so the
+    /// next trackpad sample continues from the centre instead of snapping back.
+    func centerPointer(in bounds: CGRect) -> CenterResult {
+        guard canControl() else { return .permissionDenied }
+        guard let center = ManualPointerCentering.center(of: bounds) else { return .invalidTarget }
+        inputLock.lock(); defer { inputLock.unlock() }
+        guard !isDown, !relativeDown, !penDown, !physicalButtonHeld() else { return .inputHeld }
+        let before = cursorProvider()
+        guard warpPointer(center) else { return .failed }
+        pointerRemainder = .zero
+        relativeLedger.warped(from: before, to: center, now: ProcessInfo.processInfo.systemUptime)
+        lastPostedPoint = center
+        return .centered(center)
+    }
+    static func systemWarp(_ point: CGPoint) -> Bool {
+        guard CGWarpMouseCursorPosition(point) == .success else { return false }
+        // A warp otherwise briefly decouples the physical mouse from the cursor.
+        CGAssociateMouseAndMouseCursorPosition(1)
+        return true
+    }
+    static func systemButtonHeld() -> Bool {
+        [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.combinedSessionState, button: $0) }
     }
 
     private static func activeDisplayBounds() -> [CGRect] {
@@ -88,74 +160,117 @@ final class InputInjector {
         return ids.prefix(Int(count)).map(CGDisplayBounds)
     }
 
-    func handleTrackpad(action: String, dx: Double = 0, dy: Double = 0, count: Int = 1) {
+    enum TrackpadResult: Equatable { case handled, ignored, refused(String) }
+    /// `expect`: the global point the phone showed for this press (acknowledged
+    /// pointer sessions only). It is compared with the ledger position under the
+    /// same lock the press is posted under: a press never lands anywhere else.
+    @discardableResult
+    func handleTrackpad(action: String, dx: Double = 0, dy: Double = 0, count: Int = 1,
+                        expect: CGPoint? = nil) -> TrackpadResult {
         inputLock.lock(); defer { inputLock.unlock() }
         let observed = cursorProvider()
         let now = ProcessInfo.processInfo.systemUptime
         let current = relativeLedger.base(observation:observed,now:now)
-        guard current.x.isFinite, current.y.isFinite else { return }
+        guard current.x.isFinite, current.y.isFinite else { return .ignored }
+        if let expect, ["click", "secondaryClick", "dragBegan"].contains(action),
+           !(abs(expect.x-current.x) <= PointerWire.pressTolerance && abs(expect.y-current.y) <= PointerWire.pressTolerance) {
+            return .refused("moved")
+        }
         switch action {
         case "move":
-            guard dx.isFinite, dy.isFinite, abs(dx) <= 2048, abs(dy) <= 2048 else { return }
             // Keep sub-point gain across packets without remembering an absolute
-            // pointer position: a physical mouse can move it at any time.
-            pointerRemainder.x += dx; pointerRemainder.y += dy
-            func step(_ value: CGFloat) -> CGFloat { (value + (value >= 0 ? 1e-9 : -1e-9)).rounded(.towardZero) }
-            let x = step(pointerRemainder.x), y = step(pointerRemainder.y)
-            pointerRemainder.x -= x; pointerRemainder.y -= y
-            if abs(pointerRemainder.x) < 1e-9 { pointerRemainder.x = 0 }
-            if abs(pointerRemainder.y) < 1e-9 { pointerRemainder.y = 0 }
-            guard x != 0 || y != 0,
-                  let point = PointerMapping.relative(from:current,dx:x,dy:y,displays:displaysProvider()) else { return }
+            // pointer position: a physical mouse can move it at any time. The
+            // phone's local pointer replays this exact step (RelativePointerStep).
+            guard dx.isFinite, dy.isFinite, abs(dx) <= 2048, abs(dy) <= 2048 else { return .ignored }
+            let step = RelativePointerStep.apply(from: current, remainder: pointerRemainder, dx: dx, dy: dy,
+                                                 displays: displaysProvider())
+            pointerRemainder = step.remainder
+            guard let point = step.point else { return .handled }
             postMouse(relativeDown ? .leftMouseDragged : .mouseMoved, point: point,
-                      movement:CGPoint(x:point.x-current.x,y:point.y-current.y))
+                      movement: CGPoint(x: point.x - current.x, y: point.y - current.y),
+                      number: trackpadPressNumber)
             relativeLedger.posted(point,now:now)
         case "dragBegan":
-            guard !relativeDown else { return }
-            relativeDown = true; postMouse(.leftMouseDown, point: current)
+            guard !relativeDown else { return .ignored }
+            let number = nextMouseEventNumber()
+            guard postMouse(.leftMouseDown, point: current, number: number) else { return .ignored }
+            trackpadPressNumber = number
         case "dragEnded":
-            guard relativeDown else { return }
-            relativeDown = false; postMouse(.leftMouseUp, point: current)
+            guard let number = trackpadPressNumber else { return .ignored }
+            trackpadPressNumber = nil
+            postMouse(.leftMouseUp, point: current, number: number)
         case "click", "secondaryClick":
-            guard !relativeDown else { return }
+            guard !relativeDown else { return .ignored }
             let right = action == "secondaryClick"
-            postMouse(right ? .rightMouseDown : .leftMouseDown, point: current, clicks: max(1,min(2,count)), right: right)
-            postMouse(right ? .rightMouseUp : .leftMouseUp, point: current, clicks: max(1,min(2,count)), right: right)
+            let number = nextMouseEventNumber()
+            let clickCount = max(1, min(2, count))
+            guard postMouse(right ? .rightMouseDown : .leftMouseDown, point: current,
+                            clicks: clickCount, right: right, number: number) else { return .ignored }
+            postMouse(right ? .rightMouseUp : .leftMouseUp, point: current,
+                      clicks: clickCount, right: right, number: number)
         case "scroll":
-            guard dx.isFinite, dy.isFinite, abs(dx) <= 2048, abs(dy) <= 2048 else { return }
+            guard dx.isFinite, dy.isFinite, abs(dx) <= 2048, abs(dy) <= 2048 else { return .ignored }
             scrollRemainder.x += dx; scrollRemainder.y += dy
             let x = scrollRemainder.x.rounded(), y = scrollRemainder.y.rounded()
             scrollRemainder.x -= x; scrollRemainder.y -= y
             guard x != 0 || y != 0,
                   let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                                      wheel1: Int32(y), wheel2: Int32(x), wheel3: 0) else { return }
+                                      wheel1: Int32(y), wheel2: Int32(x), wheel3: 0) else { return .handled }
             postEvent(event)
-        default: break
+        default: return .ignored
         }
+        return .handled
+    }
+    /// Ledger position and sub-point remainder, read together under the input
+    /// lock (the same base the next relative move and press will use).
+    func pointerSnapshot() -> (point: CGPoint, remainder: CGPoint) {
+        inputLock.lock(); defer { inputLock.unlock() }
+        let point = relativeLedger.base(observation:cursorProvider(),now:ProcessInfo.processInfo.systemUptime)
+        return (point, pointerRemainder)
+    }
+    /// The display list relative moves are clipped to.
+    func pointerDisplays() -> [CGRect] { displaysProvider() }
+    /// A new acknowledged pointer session starts from a whole-point remainder:
+    /// its moves are already quantized by the phone.
+    func resetPointerRemainder() {
+        inputLock.lock(); defer { inputLock.unlock() }
+        pointerRemainder = .zero
     }
     /// Public key events only. Allocate both halves before posting, never leave
     /// a modifier/key held across packets or grant broader input permissions.
     @discardableResult
     func handleGestureShortcut(_ shortcut:TrackpadShortcut,post:((CGEvent)->Void)? = nil,secureInput:Bool = IsSecureEventInputEnabled()) -> Bool {
-        guard shortcut.valid,!secureInput,post != nil || Self.hasInputControlPermission,
-              let down = CGEvent(keyboardEventSource:source,virtualKey:shortcut.key,keyDown:true),
-              let up = CGEvent(keyboardEventSource:source,virtualKey:shortcut.key,keyDown:false) else { return false }
+        guard shortcut.valid else { return false }
+        return postKeyChord(key:shortcut.key,modifiers:shortcut.modifiers,post:post,secureInput:secureInput)
+    }
+    /// macOS's standard Lock Screen shortcut, Control-Command-Q (`macAction` lock).
+    @discardableResult
+    func postLockScreenShortcut(post:((CGEvent)->Void)? = nil,secureInput:Bool = IsSecureEventInputEnabled()) -> Bool {
+        postKeyChord(key:12,modifiers:TrackpadShortcut.control|TrackpadShortcut.command,post:post,secureInput:secureInput)
+    }
+    private func postKeyChord(key:UInt16,modifiers:UInt64,post:((CGEvent)->Void)?,secureInput:Bool) -> Bool {
+        guard !secureInput,post != nil || Self.hasInputControlPermission,
+              let down = CGEvent(keyboardEventSource:source,virtualKey:key,keyDown:true),
+              let up = CGEvent(keyboardEventSource:source,virtualKey:key,keyDown:false) else { return false }
         releaseAll();inputLock.lock();defer { inputLock.unlock() }
-        down.flags = CGEventFlags(rawValue:shortcut.modifiers);up.flags = down.flags
+        down.flags = CGEventFlags(rawValue:modifiers);up.flags = down.flags
         for event in [down,up] { if let post { post(event) } else { postEvent(event) } }
         return true
     }
     /// Unicode is posted to the already-focused app, without AX writes, clipboard
     /// operations or activating another application. No text is retained or logged.
     @discardableResult
-    func handleKeyboard(_ command: KeyboardCommand, to pid: pid_t, post: ((CGEvent) -> Void)? = nil) -> Bool {
+    func handleKeyboard(_ command: KeyboardCommand, to pid: pid_t, post: ((CGEvent) -> Void)? = nil,
+                        secureInput: () -> Bool = { IsSecureEventInputEnabled() }) -> Bool {
         guard post != nil || Self.hasInputControlPermission else { return false }
         var success = true
         inputLock.lock(); defer { inputLock.unlock() }
-        func key(_ code: CGKeyCode, unicode: [UniChar]? = nil) {
+        func key(_ code: CGKeyCode, unicode: [UniChar]? = nil, flags: CGEventFlags = []) {
             guard let down = CGEvent(keyboardEventSource:source,virtualKey:code,keyDown:true),
                   let up = CGEvent(keyboardEventSource:source,virtualKey:code,keyDown:false) else { success = false; return }
-            down.flags = []; up.flags = []
+            // Modifiers ride on this one key's down/up pair only: nothing is
+            // left held across packets, focus loss or disconnect.
+            down.flags = flags; up.flags = flags
             if let unicode {
                 unicode.withUnsafeBufferPointer { buffer in
                     down.keyboardSetUnicodeString(stringLength:buffer.count,unicodeString:buffer.baseAddress!)
@@ -170,13 +285,27 @@ final class InputInjector {
         case .text:
             guard let text = command.text, !text.isEmpty else { return false }
             for chunk in KeyboardText.chunks(text) { key(0,unicode:chunk) }
+        case .key:
+            // Allowlisted names only (admission already checked); re-checked
+            // here, and never while macOS Secure Event Input is on.
+            guard !secureInput(), let name = command.key,
+                  KeyboardPhysicalKey.valid(key:name,modifiers:command.modifiers),
+                  let code = KeyboardPhysicalKey.keyCode(name) else { return false }
+            key(code,flags:CGEventFlags(rawValue:KeyboardPhysicalKey.flags(key:name,modifiers:command.modifiers ?? [])))
         }
         return success
     }
+    /// macOS 27 window tracking needs the same Quartz event number from down
+    /// through every dragged event and the corresponding release.
+    private func nextMouseEventNumber() -> Int64 {
+        mouseEventNumber = mouseEventNumber == Int32.max ? 1 : mouseEventNumber + 1
+        return mouseEventNumber
+    }
+    @discardableResult
     private func postMouse(_ type: CGEventType, point: CGPoint, clicks: Int = 1, right: Bool = false,
-                           movement:CGPoint? = nil) {
+                           movement: CGPoint? = nil, number: Int64? = nil) -> Bool {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point,
-                                  mouseButton: right ? .right : .left) else { return }
+                                  mouseButton: right ? .right : .left) else { return false }
         lastPostedPoint = point
         if let movement {
             // Public Quartz relative fields must agree with the mapped global
@@ -185,7 +314,10 @@ final class InputInjector {
             event.setIntegerValueField(.mouseEventDeltaX,value:Int64(exactly:movement.x.rounded()) ?? 0)
             event.setIntegerValueField(.mouseEventDeltaY,value:Int64(exactly:movement.y.rounded()) ?? 0)
         }
-        event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks)); postEvent(event)
+        if let number { event.setIntegerValueField(.mouseEventNumber, value: number) }
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        postPointerEvent(event)
+        return true
     }
     func pointerReadbackMetrics() -> RelativePointerLedger.Metrics {
         inputLock.lock();defer { inputLock.unlock() }
@@ -197,8 +329,10 @@ final class InputInjector {
         let releasePoint = relativeLedger.base(observation:cursorProvider(),now:ProcessInfo.processInfo.systemUptime)
         scrollRemainder = .zero; directScrollRemainder = .zero; pointerRemainder = .zero
         relativeLedger.reset()
-        if isDown || relativeDown { postMouse(.leftMouseUp, point: releasePoint, clicks: 0) }
-        isDown = false; relativeDown = false
+        if let number = touchPressNumber { postMouse(.leftMouseUp, point: releasePoint, clicks: 0, number: number) }
+        if let number = trackpadPressNumber { postMouse(.leftMouseUp, point: releasePoint, clicks: 0, number: number) }
+        touchPressNumber = nil
+        trackpadPressNumber = nil
         if penDown { postTabletPoint(phase: .up, x: nil, y: nil, pressure: 0, tiltX: 0, tiltY: 0, rotation: 0) }
         penDown = false
         if inRange { setProximity(entering: false, at: cursorProvider()) }
@@ -225,13 +359,9 @@ final class InputInjector {
     /// x/y are normalized [0,1] in video space (origin top-left).
     func handleTouch(phase: String, x: Double, y: Double) {
         inputLock.lock(); defer { inputLock.unlock() }
-        let bounds = displayBounds(displayID)   // global CG coords, y-down
-        let point = CGPoint(
-            x: bounds.origin.x + x * bounds.width,
-            y: bounds.origin.y + y * bounds.height
-        )
+        // Global CG coords, y-down. The own display maps exactly as before.
+        let point = view.globalPoint(x: x, y: y, bounds: displayBounds(displayID))
 
-        let type: CGEventType
         // Click count on the release. A cancel means "a second finger joined,
         // this was a scroll, not a tap" — but there is no CGEvent for undoing a
         // press, and a plain up over the press point is indistinguishable from a
@@ -239,32 +369,24 @@ final class InputInjector {
         // Releasing with clickCount 0 keeps the button state honest while telling
         // AppKit and WebKit not to synthesize a click. Only the cancel path gets
         // 0: a zero-click *down* is what breaks menu tracking (see above).
-        var clickState = 1
+        let posted: Bool
         switch phase {
         case "began":
-            type = .leftMouseDown
-            isDown = true
+            guard !isDown else { return }
+            let number = nextMouseEventNumber()
+            posted = postMouse(.leftMouseDown, point: point, number: number)
+            if posted { touchPressNumber = number }
         case "moved":
-            type = isDown ? .leftMouseDragged : .mouseMoved
-        case "ended":
-            guard isDown else { return }   // spurious up without a down
-            type = .leftMouseUp
-            isDown = false
-        case "cancelled":
-            guard isDown else { return }
-            type = .leftMouseUp
-            isDown = false
-            clickState = 0
+            posted = postMouse(isDown ? .leftMouseDragged : .mouseMoved, point: point, number: touchPressNumber)
+        case "ended", "cancelled":
+            guard let number = touchPressNumber else { return }
+            touchPressNumber = nil
+            posted = postMouse(.leftMouseUp, point: point, clicks: phase == "cancelled" ? 0 : 1, number: number)
         default:
             return
         }
 
-        guard let event = CGEvent(mouseEventSource: source, mouseType: type,
-                                  mouseCursorPosition: point, mouseButton: .left) else { return }
-        lastPostedPoint = point
-        relativeLedger.posted(point,now:ProcessInfo.processInfo.systemUptime)
-        event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
-        postEvent(event)
+        if posted { relativeLedger.posted(point, now: ProcessInfo.processInfo.systemUptime) }
     }
 
     /// dx/dy in display pixels, natural-scrolling sign from the phone.
@@ -272,7 +394,14 @@ final class InputInjector {
     func handleScroll(dx: Double, dy: Double) {
         inputLock.lock(); defer { inputLock.unlock() }
         let bounds = displayBounds(displayID)
-        let pixels = bounds.width > 0 ? Double(displayPixelsWide(displayID)) : 0
+        // Deltas are video pixels. On the own display those are its pixels; a
+        // viewed display is scaled into the frame, so convert through that.
+        let pixels: Double
+        if !view.own, view.videoPixelsWide > 0, view.content.width > 0 {
+            pixels = Double(view.videoPixelsWide) * view.content.width
+        } else {
+            pixels = bounds.width > 0 ? Double(displayPixelsWide(displayID)) : 0
+        }
         let scale = bounds.width > 0 && pixels > 0 ? pixels / bounds.width : 2
         guard dx.isFinite, dy.isFinite, scale.isFinite, scale > 0 else { return }
         // Keep the sub-point remainder: a slow two-finger scroll is many
@@ -453,9 +582,7 @@ final class InputInjector {
     }
 
     private func screenPoint(nx: Double, ny: Double) -> CGPoint {
-        let bounds = displayBounds(displayID)
-        return CGPoint(x: bounds.minX + nx * bounds.width,
-                       y: bounds.minY + ny * bounds.height)
+        view.globalPoint(x: nx, y: ny, bounds: displayBounds(displayID))
     }
 
     private func currentCursor() -> CGPoint {

@@ -3,6 +3,12 @@ import UIKit
 
 struct RemoteKeyboardControls: View {
     @ObservedObject var receiver: StreamReceiver
+    /// Desk Mode has its own persistent keyboard: the system keyboard opens
+    /// only when asked for (globe), never automatically over the desk.
+    var deskMode = false
+    private var systemKeyboardVisible: Bool {
+        receiver.connected && receiver.keyboardPresentation.presented && (!deskMode || receiver.keyboardPresentation.presentedManually)
+    }
     var body: some View {
         GeometryReader { geometry in
             VStack(alignment:.leading,spacing:6) {
@@ -19,7 +25,7 @@ struct RemoteKeyboardControls: View {
             }.frame(maxWidth:280,alignment:.leading)
                 .padding(.leading,geometry.safeAreaInsets.leading+12)
                 .padding(.top,geometry.safeAreaInsets.top+8)
-            if receiver.connected && receiver.keyboardPresentation.visible {
+            if systemKeyboardVisible {
                 VStack {
                     Spacer(minLength:0)
                     HStack {
@@ -34,13 +40,14 @@ struct RemoteKeyboardControls: View {
                     }
                 }.padding(.trailing,geometry.safeAreaInsets.trailing+12).padding(.bottom,8)
             }
-            RemoteKeyboardEditor(receiver:receiver).frame(width:1,height:1).opacity(0.01).accessibilityHidden(true)
+            RemoteKeyboardEditor(receiver:receiver,deskMode:deskMode).frame(width:1,height:1).opacity(0.01).accessibilityHidden(true)
         }
     }
 }
 
 private struct RemoteKeyboardEditor: UIViewRepresentable {
     @ObservedObject var receiver: StreamReceiver
+    var deskMode = false
     func makeCoordinator() -> Coordinator { Coordinator(receiver:receiver) }
     func makeUIView(context:Context) -> CommitTextView {
         let view = CommitTextView()
@@ -58,10 +65,15 @@ private struct RemoteKeyboardEditor: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view:CommitTextView,context:Context) {
-        let visible = receiver.connected && receiver.keyboardPresentation.visible
+        context.coordinator.focusChanged(to: receiver.keyboardPresentation.focus?.token, in: view)
+        let desk = deskMode
+        func wanted(_ r: StreamReceiver) -> Bool {
+            r.connected && r.keyboardPresentation.presented && (!desk || r.keyboardPresentation.presentedManually)
+        }
+        let visible = wanted(receiver)
         if visible && !view.isFirstResponder {
             DispatchQueue.main.async { [weak view, weak receiver] in
-                guard receiver?.keyboardPresentation.visible == true else { return }
+                guard let receiver, wanted(receiver) else { return }
                 view?.becomeFirstResponder()
             }
         } else if !visible && view.isFirstResponder {
@@ -80,13 +92,19 @@ private struct RemoteKeyboardEditor: UIViewRepresentable {
         weak var receiver:StreamReceiver?
         weak var view:UITextView?
         private var resetting = false
+        private var focusToken: String?
         init(receiver:StreamReceiver) { self.receiver = receiver }
+        func focusChanged(to token: String?, in view: UITextView) {
+            guard token != focusToken else { return }
+            focusToken = token
+            reset(view)
+        }
         func reset(_ view:UITextView) {
             resetting = true; view.text = KeyboardText.sentinel
             view.selectedRange = NSRange(location:1,length:0); resetting = false
         }
         func textView(_ textView:UITextView, shouldChangeTextIn range:NSRange,replacementText text:String) -> Bool {
-            guard !resetting else { return false }
+            guard !resetting, receiver?.keyboardPresentation.acceptsNativeText == true else { return false }
             if textView.markedTextRange == nil && textView.text == KeyboardText.sentinel {
                 if text.isEmpty && range.length > 0 { receiver?.sendKeyboard(.backspace); return false }
                 if text == "\n" { receiver?.sendKeyboard(.enter); return false }

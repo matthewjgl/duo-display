@@ -19,8 +19,11 @@ final class PairingExchange {
     }
     private let connection: NWConnection
     private let coordinator: PairingApprovalCoordinator
-    private let privateKey = P256.KeyAgreement.PrivateKey()
-    private let nonce = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+    private let privateKey: P256.KeyAgreement.PrivateKey
+    private let nonce: Data
+    /// QR first pairing: the peer's commitment was obtained out of band (the
+    /// scanned code), so any other committed key is refused before reveal.
+    private let expectedPeerCommitment: Data?
     private let initiator: Bool
     private let ownID: String
     private let name: String
@@ -41,8 +44,26 @@ final class PairingExchange {
     var onComplete: ((String, SymmetricKey) -> Void)?
     var onFailure: ((Error) -> Void)?
 
+    /// Pre-generated opening material for a QR invitation: the Mac publishes the
+    /// commitment of this exact opening in its QR code before any network contact.
+    struct PreparedOpening {
+        let privateKey: P256.KeyAgreement.PrivateKey
+        let nonce: Data
+        let commitment: Data
+        init(ownID: String, name: String, initiator: Bool) throws {
+            privateKey = P256.KeyAgreement.PrivateKey()
+            nonce = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            commitment = try PairingV2.Opening(id: ownID, name: PairingV2.displayName(name), initiator: initiator,
+                                               publicKey: privateKey.publicKey.rawRepresentation, nonce: nonce).commitment()
+        }
+    }
+
     init(connection: NWConnection, coordinator: PairingApprovalCoordinator,
-         ownID: String, name: String, initiator: Bool) {
+         ownID: String, name: String, initiator: Bool,
+         prepared: PreparedOpening? = nil, expectedPeerCommitment: Data? = nil) {
+        self.privateKey = prepared?.privateKey ?? P256.KeyAgreement.PrivateKey()
+        self.nonce = prepared?.nonce ?? SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        self.expectedPeerCommitment = expectedPeerCommitment
         self.connection = connection; self.coordinator = coordinator
         self.ownID = ownID; self.name = PairingV2.displayName(name); self.initiator = initiator
     }
@@ -82,6 +103,7 @@ final class PairingExchange {
         connection.start(queue: .main)
     }
 
+    var isActive: Bool { active }
     func cancel() {
         if active { fail(ExchangeError.disconnected) }
         else { connection.cancel() }
@@ -130,6 +152,13 @@ final class PairingExchange {
                   let encoded = object["commitment"] as? String,
                   let commitment = Data(base64Encoded: encoded), commitment.count == 32
             else { throw ExchangeError.invalidMessage }
+            if let expected = expectedPeerCommitment {
+                // Constant-time comparison via CryptoKit, like Opening.verify.
+                let k = SymmetricKey(data: Data("SideExtend QR commitment comparison v1".utf8))
+                guard HMAC<SHA256>.isValidAuthenticationCode(HMAC<SHA256>.authenticationCode(for: expected, using: k),
+                                                             authenticating: commitment, using: k)
+                else { throw ExchangeError.invalidMessage }
+            }
             precommitDeadline?.cancel()
             peerCommitment = commitment
             let opening = ownOpening

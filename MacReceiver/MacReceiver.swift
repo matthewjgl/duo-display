@@ -438,7 +438,7 @@ final class ReceiverVideoView: NSView {
         layer?.addSublayer(displayLayer)
         layer?.addSublayer(cursorLayer)
 
-        receiver.onCursor = { [weak self] x, y, visible in
+        receiver.onCursor = { [weak self] x, y, visible, _ in
             self?.moveCursor(x: x, y: y, visible: visible)
         }
         receiver.onCursorImage = { [weak self] image, anchor, normSize in

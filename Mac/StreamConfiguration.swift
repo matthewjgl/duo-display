@@ -7,6 +7,16 @@ import Foundation
 enum StreamQuality: String, CaseIterable {
     case best, balanced, fast
 
+    /// Away from Home needs readable text at full-screen scale. Leave the
+    /// receiver's bitrate and FPS caps in place, including Low's data limit.
+    static func remote(for preset: PhoneStreamingOptions.Quality?) -> Self {
+        switch preset {
+        case .low: return .fast
+        case .auto, .high, .ultra, nil: return .best
+        case .balanced, .custom: return .balanced
+        }
+    }
+
     var scale: Double {
         switch self {
         case .best: return 1.0
@@ -81,6 +91,20 @@ struct VideoStreamConfiguration: Equatable {
     // H.264 High@L5.2 MaxMBPS. VideoToolbox silently rejects output when a
     // requested raster × rate crosses this boundary (issue #271).
     static let maxMacroblocksPerSecond = 2_073_600
+
+    /// Aim for panel density in the visible crop while preserving the full
+    /// source for panning. Bound the offscreen pixels for mismatched shapes.
+    static func remotePresentationLimit(source: PixelSize, panel: PixelSize) -> PixelSize {
+        guard source.width > 1, source.height > 1, panel.width > 1, panel.height > 1 else { return panel }
+        let sourceArea = Double(source.width) * Double(source.height)
+        let panelArea = Double(panel.width) * Double(panel.height)
+        let cover = max(Double(panel.width) / Double(source.width),
+                        Double(panel.height) / Double(source.height))
+        let scale = min(cover, sqrt(1.35 * panelArea / sourceArea))
+        guard scale < 1 else { return source }
+        return PixelSize(width: max(2, Int(Double(source.width) * scale)),
+                         height: max(2, Int(Double(source.height) * scale)))
+    }
 
     let codec: String
     let encodedSize: PixelSize
@@ -248,18 +272,21 @@ struct VideoStreamConfiguration: Equatable {
                               legacyCeiling: PixelSize? = nil,
                               receiverCapabilities: [VideoCapability]? = nil,
                               displayMaxFrameRate: Int? = nil,
-                              presentable: PixelSize? = nil) throws -> Self {
+                              presentable: PixelSize? = nil,
+                              requestedFramesPerSecond: Int = defaultFramesPerSecond) throws -> Self {
         let fromCanvas = try make(source: canvas, quality: quality, codec: codec,
                                   legacyCeiling: legacyCeiling,
                                   receiverCapabilities: receiverCapabilities,
                                   displayMaxFrameRate: displayMaxFrameRate,
-                                  presentable: presentable)
+                                  presentable: presentable,
+                                  requestedFramesPerSecond: requestedFramesPerSecond)
         guard panel != canvas,
               let fromPanel = try? make(source: panel, quality: quality, codec: codec,
                                         legacyCeiling: legacyCeiling,
                                         receiverCapabilities: receiverCapabilities,
                                         displayMaxFrameRate: displayMaxFrameRate,
-                                        presentable: presentable),
+                                        presentable: presentable,
+                                        requestedFramesPerSecond: requestedFramesPerSecond),
               fromPanel.encodedSize.width <= canvas.width,
               fromPanel.encodedSize.height <= canvas.height,
               fromPanel.encodedSize.width * fromPanel.encodedSize.height
@@ -351,5 +378,71 @@ struct FrameRateLimiter {
             nextDeadline = time + interval
         }
         return true
+    }
+}
+
+/// Local queue pressure and the phone's frame age both matter. A remote
+/// carrier can buffer video after the Mac's loopback writer has accepted it.
+struct RemoteBitrateRecovery {
+    private let needsReceiverFeedback: Bool
+    private var step: Int
+    private var lastDrop = -Double.infinity
+    private var lastPressure = -Double.infinity
+    private var nextReduction = -Double.infinity
+    private var nextRecovery = -Double.infinity
+    private var lastFeedback = -Double.infinity
+    private var healthySince: Double?
+
+    init(needsReceiverFeedback: Bool = false) {
+        self.needsReceiverFeedback = needsReceiverFeedback
+        step = needsReceiverFeedback ? 2 : 0
+    }
+
+    func target(_ base: Int) -> Int {
+        min(base, max(500_000, base >> step))
+    }
+
+    mutating func backpressure(base: Int, now: Double) -> Int? {
+        let clustered = now - lastDrop < 0.5
+        lastDrop = now
+        guard clustered else { return nil }
+        return reduce(base: base, now: now)
+    }
+
+    /// The established receiver reports about once a second. A single slow
+    /// tail with a normal median is a hitch, not a reason to cut quality.
+    mutating func receiverFeedback(median: Double, p95: Double?, base: Int, now: Double) -> Int? {
+        guard median.isFinite, median >= 0 else { return nil }
+        let tail = max(median, p95 ?? median)
+        let previousFeedback = lastFeedback
+        lastFeedback = now
+        if median >= 250 || (median >= 160 && tail >= 250) {
+            return reduce(base: base, now: now)
+        }
+        if median <= 120 && tail <= 200 {
+            if healthySince == nil || now - previousFeedback > 2.5 { healthySince = now }
+        } else {
+            healthySince = nil
+        }
+        return nil
+    }
+
+    mutating func recover(base: Int, now: Double) -> Int? {
+        guard step > 0, now - lastDrop >= 3, now - lastPressure >= 3, now >= nextRecovery else { return nil }
+        if needsReceiverFeedback {
+            guard let healthySince, now - healthySince >= 3, now - lastFeedback <= 2.5 else { return nil }
+        }
+        step -= 1
+        nextRecovery = now + 3
+        return target(base)
+    }
+
+    private mutating func reduce(base: Int, now: Double) -> Int? {
+        lastPressure = now
+        healthySince = nil
+        guard now >= nextReduction, step < 5 else { return nil }
+        step += 1
+        nextReduction = now + 0.75
+        return target(base)
     }
 }
