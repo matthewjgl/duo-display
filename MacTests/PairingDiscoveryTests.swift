@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import Network
 import dnssd
 
@@ -58,6 +59,23 @@ final class PairingDiscoveryTests: XCTestCase {
         }
         XCTAssertFalse(found(), "Discovery loss must remove the pairing row")
         XCTAssertFalse(mac.isAdvertising)
+    }
+    func testNearbyQRCodeReachesThePairingListenerWithoutBonjour() async throws {
+        let mac = PairingDiscovery(watchesPath: false)
+        let phone = PairingDiscovery(watchesPath: false)
+        defer { phone.cancelPairing(); mac.stop(); phone.stop() }
+        mac.advertise(name: "Duo QR QA " + UUID().uuidString.prefix(8), persistent: true)
+        for _ in 0..<250 where mac.listenerPort == nil { try await Task.sleep(nanoseconds: 20_000_000) }
+        let port = try XCTUnwrap(mac.listenerPort, mac.diagnostics)
+        let invite = try XCTUnwrap(LocalPairingInvite(LocalPairingInvite(name: "QA Mac", port: port, hosts: ["127.0.0.1"])!.text))
+        XCTAssertTrue(phone.macs.isEmpty, "The phone never browsed, so only the QR address can reach the Mac")
+        var macStarted = false
+        let watch = mac.$isPairing.sink { if $0 { macStarted = true } }
+        defer { watch.cancel() }
+        XCTAssertTrue(phone.pair(invite: invite, name: "QA Phone", localAddresses: ["127.0.0.1"]))
+        XCTAssertTrue(phone.isPairing)
+        for _ in 0..<250 where !macStarted { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(macStarted, "The Mac must accept the directly dialed pairing connection. mac=\(mac.status) phone=\(phone.status)")
     }
     func testPairingWindowClosesWithoutLeavingAnAdvertisedListener() async throws {
         let mac = PairingDiscovery(pairingWindow: 0.1)

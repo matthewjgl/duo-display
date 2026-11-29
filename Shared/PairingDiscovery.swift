@@ -21,7 +21,10 @@ final class PairingDiscovery: ObservableObject {
     private var path: NWPathMonitor?
     private var recovery: Task<Void, Never>?
     private var recoveryAttempt = 0
-    private var registrationBlocked = false
+    /// macOS refused the Bonjour registration (Local Network access is off).
+    @Published private(set) var registrationBlocked = false
+    /// The pairing listener's port once it is ready, for the nearby pairing QR code.
+    @Published private(set) var listenerPort: UInt16?
     var onApprovalNeeded: (() -> Void)?
 
     @Published private(set) var lastFailure: String?
@@ -134,7 +137,7 @@ final class PairingDiscovery: ObservableObject {
     private func openListener(name: String) {
         registrationBlocked = false
         let old = listener; listener = nil; old?.service = nil; old?.cancel()
-        window?.cancel(); window = nil; isAdvertising = false
+        window?.cancel(); window = nil; isAdvertising = false; listenerPort = nil
         do {
             let parameters = NWParameters.tcp
             let listen = try NWListener(using: parameters)
@@ -147,6 +150,7 @@ final class PairingDiscovery: ObservableObject {
                     guard let self, let listen, self.listener === listen else { return }
                     switch state {
                     case .ready:
+                        self.listenerPort = listen.port?.rawValue
                         if !self.isAdvertising { self.advertiserState = "Listener ready; registering Bonjour" }
                     case .waiting(let error), .failed(let error):
                         self.isAdvertising = false
@@ -154,7 +158,7 @@ final class PairingDiscovery: ObservableObject {
                         self.status = DiscoveryGuidance.failure(error, on: .mac)
                         self.registrationBlocked = DiscoveryGuidance.isPolicyDenied(error)
                         if !DiscoveryGuidance.isPolicyDenied(error) { self.scheduleRecovery() }
-                    case .cancelled: self.isAdvertising = false
+                    case .cancelled: self.isAdvertising = false; self.listenerPort = nil
                     default: break
                     }
                 }
@@ -227,6 +231,20 @@ final class PairingDiscovery: ObservableObject {
         return true
     }
 
+    /// Pairs with a Mac from its nearby pairing QR code, dialing its address
+    /// directly instead of waiting for a Bonjour advertisement.
+    @discardableResult
+    func pair(invite: LocalPairingInvite, name: String, localAddresses: [String],
+              onPaired: ((String) -> Void)? = nil) -> Bool {
+        guard exchange == nil, let port = NWEndpoint.Port(rawValue: invite.port) else { return false }
+        lastFailure = nil
+        pairedAction = onPaired
+        emptyHint?.cancel()
+        let host = NWEndpoint.Host(invite.preferredHost(localAddresses: localAddresses))
+        start(NWConnection(to: .hostPort(host: host, port: port), using: .tcp), name: name, initiator: true)
+        return true
+    }
+
     private func start(_ connection: NWConnection, name: String, initiator: Bool) {
         let exchange = PairingExchange(connection: connection, coordinator: .shared,
             ownID: PairingApprovalCoordinator.localID, name: name, initiator: initiator)
@@ -261,7 +279,7 @@ final class PairingDiscovery: ObservableObject {
         path?.cancel(); path = nil
         window?.cancel(); window = nil
         emptyHint?.cancel(); emptyHint = nil
-        listener?.service = nil; listener?.cancel(); listener = nil; isAdvertising = false
+        listener?.service = nil; listener?.cancel(); listener = nil; isAdvertising = false; listenerPort = nil
         advertiserState = "Pairing is closed"
         browser?.cancel(); browser = nil; macs = []; browserState = "Not searching"
         exchange?.cancel(); exchange = nil

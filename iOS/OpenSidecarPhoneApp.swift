@@ -703,7 +703,9 @@ struct IdleView: View {
     /// Unpaired Macs found nearby. Pairing another Mac by QR and the
     /// connection help live in the home rows.
     @ViewBuilder private var nearbyMacs: some View {
-        if !connectionOptions.isEmpty {
+        if connectionOptions.isEmpty && trusted.rememberedPeers.isEmpty && !receiver.connected && !localBusy {
+            searchingForMacs
+        } else if !connectionOptions.isEmpty {
             PhoneHomeCard {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -720,6 +722,41 @@ struct IdleView: View {
                             busy: localBusy && selectedOption == option.id) { pair(option) }
                     }
                 }
+            }
+        }
+    }
+
+    /// Shown before the first Mac is found, so a new user can rescan and sees what to check.
+    private var searchingForMacs: some View {
+        PhoneHomeCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Nearby Macs").font(.headline).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button(action: refreshMacs) {
+                        Label("Refresh", systemImage: "arrow.clockwise").frame(minHeight: 44)
+                    }
+                    .disabled(connectionBusy)
+                    .accessibilityIdentifier("home-refresh-macs")
+                }
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Looking for Macs on this network…").font(.subheadline)
+                }
+                Text("Open SideExtend on the Mac and keep both devices on the same Wi-Fi. If your Mac doesn't appear, click Pairing QR code on the Mac's Devices page and scan it here.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button { showScanner = true } label: {
+                    Label("Scan pairing QR code", systemImage: "qrcode.viewfinder").frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                Text("Still nothing? Turn on Local Network for SideExtend on the Mac in System Settings → Privacy & Security, and on this iPhone in Settings.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Open iPhone Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+                .frame(minHeight: 44)
             }
         }
     }

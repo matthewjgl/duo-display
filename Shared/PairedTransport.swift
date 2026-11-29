@@ -8,6 +8,15 @@ import CryptoKit
 enum PairedTransport {
     static let serviceType = "_duostream._tcp"
     static func identity(_ a: String, _ b: String) -> String { [a, b].sorted().joined(separator: ":") }
+
+    /// A port both devices derive from the pair, so a phone paired by QR code can
+    /// dial the Mac's address directly when Bonjour discovery is blocked. The Mac
+    /// falls back to any free port (Bonjour only) if this one is taken.
+    static func directPort(_ a: String, _ b: String) -> UInt16 {
+        let digest = SHA256.hash(data: Data(identity(a, b).utf8))
+        let value = digest.prefix(2).reduce(0) { ($0 << 8) | UInt16($1) }
+        return 50_000 + value % 10_000
+    }
     static func streamService(_ identity: String) -> String {
         "Duo-" + SHA256.hash(data: Data(identity.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }

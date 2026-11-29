@@ -25,6 +25,8 @@ final class TrustedConnections: ObservableObject {
     static let receiverDiscoveryPending = "Phone discovery is still pending. Keep both apps open and retry."
     @Published private(set) var serverStatus = "No paired-Mac service started"
     private var listeners: [String: NWListener] = [:]
+    /// Phones whose pair-derived direct port was busy; their listener uses any free port.
+    private var directPortTaken: Set<String> = []
     private var browser: BonjourBrowser?
     private var request: NWConnection?
     private var candidates: [NWConnection] = []
@@ -283,7 +285,10 @@ final class TrustedConnections: ObservableObject {
         for peer in peers() {
             do {
                 guard let key = try lookup(peer) else { continue }
-                let server = try NWListener(using: PairedTransport.parameters(key: key, identity: Self.identity(ownID, peer)))
+                let parameters = PairedTransport.parameters(key: key, identity: Self.identity(ownID, peer))
+                let direct = NWEndpoint.Port(rawValue: PairedTransport.directPort(ownID, peer))
+                let server = try direct.flatMap { directPortTaken.contains(peer) ? nil : try NWListener(using: parameters, on: $0) }
+                    ?? NWListener(using: parameters)
                 var txt = NWTXTRecord(); txt["mac"] = ownID; txt["phone"] = peer; txt["name"] = serveName
                 let state = availability() ?? "ready"
                 txt["state"] = state
@@ -371,6 +376,10 @@ final class TrustedConnections: ObservableObject {
                         guard let self, let server, self.listeners[peer] === server else { return }
                         switch state {
                         case .waiting(let error), .failed(let error):
+                            // Another process owns the pair-derived port: reopen at once on any free port.
+                            if case .posix(.EADDRINUSE) = error, self.directPortTaken.insert(peer).inserted {
+                                self.refreshServers(); return
+                            }
                             self.serverStatus = DiscoveryGuidance.failure(error, on: .mac)
                             self.scheduleServerRetry()
                         default: break
@@ -620,8 +629,30 @@ final class TrustedConnections: ObservableObject {
         pairedWait = Task { [weak self] in
             try? await Task.sleep(nanoseconds:UInt64(discoveryTimeout*1_000_000_000))
             guard !Task.isCancelled,let self,self.connectIntent == intent,!self.connecting else { return }
+            if self.tryDirectConnection() { return }
             self.fail(self.generation,message:"Mac not reachable. Keep both apps open on the same Wi-Fi, then tap Try again. If pairing was removed on the Mac, use Forget in Settings, then pair again.",retryable:true)
         }
+    }
+
+    /// Saved when a Mac is paired from its nearby QR code, for networks where Bonjour never reaches the phone.
+    func rememberDirectHosts(_ hosts: [String], for peer: String) {
+        preferences.set(hosts, forKey: Self.directHostsKey(peer))
+    }
+    static func directHostsKey(_ peer: String) -> String { "duo.directHosts." + peer }
+
+    /// Dials the address from the pairing QR code on the pair-derived port when
+    /// Bonjour found nothing. The same TLS key and challenge still authenticate it.
+    private func tryDirectConnection() -> Bool {
+        guard let peer = awaitingPairedMac, let receiver, !connecting,
+              let hosts = preferences.stringArray(forKey: Self.directHostsKey(peer)),
+              let invite = LocalPairingInvite(name: "", port: 1, hosts: hosts),
+              let port = NWEndpoint.Port(rawValue: PairedTransport.directPort(ownID, peer)) else { return false }
+        let local = LocalPairingInvite.hosts(fromCandidates: RemoteAccessClient.localCandidates(port: 0))
+        pairedWait?.cancel(); pairedWait = nil
+        Log.info("trusted connect: no Bonjour result; dialing the address saved from the pairing QR code")
+        connectTrusted(endpoint: .hostPort(host: .init(invite.preferredHost(localAddresses: local)), port: port),
+                       macID: peer, receiver: receiver)
+        return true
     }
     private func tryPairedConnection() {
         guard connectIntent != nil, intentRetry == nil, let peer = awaitingPairedMac,

@@ -1782,6 +1782,7 @@ struct ContentView: View {
 
     static let size = CGSize(width: 820, height: 640)
     @State private var page: DuoMacPage
+    @State private var showPairingQR = false
 
     @StateObject private var setupGuide: PermissionSetupGuide
 
@@ -1799,6 +1800,28 @@ struct ContentView: View {
 
     var body: some View {
         content.modifier(PairingApprovalPresenter()).macSurface()
+            .sheet(isPresented: $showPairingQR) { NearbyPairingQRSheet() }
+    }
+
+    /// Explains why iPhones can't find this Mac, instead of a silent missing entry on the phone.
+    private var notDiscoverableCard: some View {
+        DuoMacCard(pairingDiscovery.registrationBlocked ? "iPhones can't find this Mac" : "Opening pairing on this network…",
+                   symbol: "exclamationmark.triangle") {
+            Text(pairingDiscovery.registrationBlocked
+                 ? "macOS is blocking SideExtend from the local network. Turn on SideExtend in System Settings → Privacy & Security → Local Network, then quit and reopen SideExtend."
+                 : pairingDiscovery.status)
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if pairingDiscovery.registrationBlocked {
+                    Button("Open Local Network Settings") { PermissionMonitor.openPrivacyPane("Privacy_LocalNetwork") }
+                        .buttonStyle(.macPrimary)
+                    Button("Reopen SideExtend") { PermissionSetupGuide.reopen() }
+                }
+                Button("Try again") {
+                    PairingDiscovery.shared.advertise(name: Host.current().localizedName ?? "Mac", persistent: true)
+                }
+            }
+        }
     }
 
     private var content: some View {
@@ -1813,6 +1836,11 @@ struct ContentView: View {
                     }
                     Spacer()
                     if page == .devices {
+                        Button { showPairingQR = true } label: {
+                            Label("Pairing QR code", systemImage: "qrcode")
+                        }
+                        .disabled(pairingDiscovery.listenerPort == nil)
+                        .help("Show a code the iPhone can scan to pair over this network, even when it can't find this Mac automatically.")
                         if pairingDiscovery.isAdvertising {
                             Label("Ready to pair", systemImage: "checkmark.shield")
                                 .macChip()
@@ -1926,6 +1954,7 @@ struct ContentView: View {
 
     private var devicesPage: some View {
         VStack(alignment: .leading, spacing: 20) {
+            if !pairingDiscovery.isAdvertising { notDiscoverableCard }
             DuoWorkspaceOverview(connected: controller.running,
                                  extended: controller.mode == .extend)
             HStack {

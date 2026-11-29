@@ -279,6 +279,15 @@ struct PhoneDevicesSection<Footer: View>: View {
             pendingScan = nil
             let name = deviceName.isEmpty ? UIDevice.current.name : deviceName
             guard previewScene == nil else { return }
+            // A nearby pairing code from Devices on the Mac dials the Mac directly over Wi-Fi.
+            if let invite = LocalPairingInvite(text) {
+                let local = LocalPairingInvite.hosts(fromCandidates: RemoteAccessClient.localCandidates(port: 0))
+                _ = PairingDiscovery.shared.pair(invite: invite, name: PhoneName.current().name, localAddresses: local) { [receiver] peer in
+                    TrustedConnections.shared.rememberDirectHosts(invite.hosts, for: peer)
+                    _ = TrustedConnections.shared.connectAfterPairing(peer, receiver: receiver)
+                }
+                return
+            }
             client.pair(scanned: text, deviceName: name)
         }) {
             PairingScannerSheet { text in pendingScan = text; showScanner = false }
@@ -735,7 +744,7 @@ struct PairingScannerSheet: View {
                     .aspectRatio(1, contentMode: .fit)
                     .frame(maxWidth: 350)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    Text("Point the camera at the QR code in SideExtend on your Mac (Remote Control page). You’ll compare a 6-digit code before anything is trusted.")
+                    Text("Point the camera at the pairing QR code in SideExtend on your Mac: Devices → Pairing QR code for this Wi-Fi, or Remote Control for Away from Home. You’ll compare a 6-digit code before anything is trusted.")
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                     if cameraAuthorization == .denied {

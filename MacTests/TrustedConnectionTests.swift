@@ -66,6 +66,8 @@ final class TrustedConnectionTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let port = try XCTUnwrap(mac.listeningPort(for: "phone"))
+        XCTAssertEqual(port.rawValue, PairedTransport.directPort("mac", "phone"),
+                       "A QR-paired phone dials this pair-derived port when Bonjour is blocked")
         let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
         let received = try await phone.requestWidgetSnapshot(from: "mac", endpoint: endpoint)
         XCTAssertEqual(received, snapshot)
