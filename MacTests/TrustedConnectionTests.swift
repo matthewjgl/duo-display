@@ -46,7 +46,10 @@ final class TrustedConnectionTests: XCTestCase {
         let image = try XCTUnwrap(MacScreenPreview.fixtureImage())
         let jpeg = try XCTUnwrap(MacScreenPreview.jpeg(image))
         XCTAssertGreaterThan(jpeg.count, 4096, "The JPEG travels outside the existing bounded JSON frame")
-        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: jpeg, capturedAt: Date()))
+        // Whole seconds: the header carries the time as a JSON number, which need not
+        // round-trip a sub-second Date bit for bit.
+        let capturedAt = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: jpeg, capturedAt: capturedAt))
         var requests = 0
         var allowed = true
         mac.widgetSnapshotHandler = { peer in

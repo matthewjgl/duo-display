@@ -19,15 +19,15 @@ final class LocalNetworkStatusTests: XCTestCase {
     }
     private func settle() async throws { try await Task.sleep(nanoseconds: 80_000_000) }
 
-    func testReadyWithNoResultsIsUnknownNotDeniedOrAllowed() async throws {
+    func testReadyWithoutPolicyDenialMeansAllowed() async throws {
         let p = Probe(), m = monitor(Probe())
         XCTAssertEqual(m.status, .unknown)
         let check = monitor(p); check.recheck(); XCTAssertEqual(check.status, .checking)
         p.state?(.ready)
         try await settle()
-        XCTAssertEqual(check.status, .unknown)
+        XCTAssertEqual(check.status, .allowed)
         XCTAssertTrue(p.cancelled)
-        XCTAssertTrue(check.status.detail.contains("does not mean permission was denied"))
+        XCTAssertEqual(check.status.title, "Allowed")
     }
     func testExplicitBonjourPolicyDenialOnly() {
         for state: NWBrowser.State in [.waiting(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))), .failed(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied)))] {
@@ -98,7 +98,7 @@ final class LocalNetworkStatusTests: XCTestCase {
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("build/local-network-status-20261117/previews")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let states: [LocalNetworkStatus] = [.unknown, .checking, .available, .connected, .denied, .unavailable("Network is unavailable.")]
+        let states: [LocalNetworkStatus] = [.unknown, .checking, .allowed, .available, .connected, .denied, .unavailable("Network is unavailable.")]
         for (i, status) in states.enumerated() {
             for width: CGFloat in [360, 620] {
                 let view = LocalNetworkPermissionRow(status: status, openSettings: {})

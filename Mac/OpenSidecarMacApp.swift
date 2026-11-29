@@ -61,11 +61,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let presentation = SenderController.shared.presentation
         NSApp.setActivationPolicy(presentation == .dock ? .regular : .accessory)
         let defaults = UserDefaults.standard
-        let firstSetupKey = "duo.hasShownInitialSetup"
-        let firstSetup = !defaults.bool(forKey: firstSetupKey)
-        if firstSetup { defaults.set(true, forKey: firstSetupKey) }
-        if firstSetup && (!CGPreflightScreenCaptureAccess() || !InputInjector.hasInputControlPermission) {
-            MainWindow.show(initialPage: .permissions)
+        let permissions = PermissionSnapshot(screenRecording: CGPreflightScreenCaptureAccess(),
+                                             deviceControl: InputInjector.hasInputControlPermission,
+                                             phoneKeyboard: AXIsProcessTrusted())
+        // Installs that already finished the old one-time setup keep their choices.
+        let earlierSetupKey = "duo.hasShownInitialSetup"
+        if defaults.bool(forKey: earlierSetupKey) && permissions.requiredGranted { PermissionSetupGuide.finish() }
+        defaults.set(true, forKey: earlierSetupKey)
+        if PermissionSetupGuide.shouldRun(permissions) {
+            MainWindow.show(initialPage: .permissions, guidedSetup: true)
         } else if presentation != .menuBar {
             MainWindow.show()
         }
@@ -88,7 +92,7 @@ enum MainWindow {
     // app's single Sparkle updater.
     static var updater: SPUStandardUpdaterController?
 
-    static func show(initialPage: DuoMacPage = .devices) {
+    static func show(initialPage: DuoMacPage = .devices, guidedSetup: Bool = false) {
         if window == nil {
             let w = NSWindow(
                 contentRect: NSRect(origin: .zero, size: ContentView.size),
@@ -97,7 +101,8 @@ enum MainWindow {
             w.title = "SideExtend"
             w.contentView = NSHostingView(
                 rootView: ContentView(controller: SenderController.shared,
-                                      updater: updater, initialPage: initialPage))
+                                      updater: updater, initialPage: initialPage,
+                                      guidedSetup: guidedSetup))
             w.isReleasedWhenClosed = false
             w.center()
             window = w
@@ -1778,10 +1783,14 @@ struct ContentView: View {
     static let size = CGSize(width: 820, height: 640)
     @State private var page: DuoMacPage
 
-    init(controller: SenderController, updater: SPUStandardUpdaterController?, initialPage: DuoMacPage = .devices) {
+    @StateObject private var setupGuide: PermissionSetupGuide
+
+    init(controller: SenderController, updater: SPUStandardUpdaterController?, initialPage: DuoMacPage = .devices,
+         guidedSetup: Bool = false) {
         self.controller = controller
         self.updater = updater
         _page = State(initialValue: initialPage)
+        _setupGuide = StateObject(wrappedValue: PermissionSetupGuide(active: guidedSetup))
     }
 
     private var missingPermissions: Int {
@@ -2119,6 +2128,8 @@ struct ContentView: View {
     }
 
     private var permissionsPage: some View {
+        VStack(alignment: .leading, spacing: 20) {
+        if setupGuide.active { setupIntro }
         DuoMacCard("Allow the connection", symbol: "lock.shield") {
                     permissionRow(
                         "Screen Recording",
@@ -2150,8 +2161,67 @@ struct ContentView: View {
             }
                 .controlSize(.small)
         }
-        .onAppear { recheckLocalNetwork() }
+        }
+        .onAppear {
+            recheckLocalNetwork()
+            guard setupGuide.active else { return }
+            setupGuide.snapshot = { [permissions] in
+                permissions.refresh()
+                return PermissionSnapshot(screenRecording: permissions.screenRecording,
+                                          deviceControl: permissions.inputControl,
+                                          phoneKeyboard: permissions.keyboardFocusAccess)
+            }
+            setupGuide.request = { [permissions] step in
+                switch step {
+                case .localNetwork: recheckLocalNetwork()
+                case .deviceControl: permissions.requestInputControl()
+                case .phoneKeyboard: permissions.requestKeyboardFocus()
+                case .screenRecording: permissions.requestScreenRecording()
+                }
+            }
+            setupGuide.start()
+        }
         .onDisappear { localNetwork.stop() }
+    }
+
+    /// First-launch guidance above the permission list while SideExtend asks for each one.
+    private var setupIntro: some View {
+        DuoMacCard("Set up SideExtend", symbol: "sparkles") {
+            Text(permissions.screenRecording && permissions.inputControl
+                 ? "SideExtend has what it needs. You can change these any time in System Settings → Privacy & Security."
+                 : "SideExtend asks for each permission in turn. Answer each prompt or turn SideExtend on in System Settings, then come back here for the next one. After Screen Recording, macOS may ask you to quit and reopen SideExtend.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let step = setupGuide.current {
+                Label("Now asking: \(Self.setupTitle(step))", systemImage: "arrow.right.circle")
+                    .font(.callout)
+            }
+            let current = PermissionSnapshot(screenRecording: permissions.screenRecording,
+                                             deviceControl: permissions.inputControl,
+                                             phoneKeyboard: permissions.keyboardFocusAccess)
+            if setupGuide.mayNeedReopen(current) {
+                Text("Turned it on in System Settings but it still shows off? Reopen SideExtend to apply it. Setup picks up where you left off.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if setupGuide.mayNeedReopen(current) {
+                    Button("Reopen SideExtend") { PermissionSetupGuide.reopen() }.buttonStyle(.macPrimary)
+                }
+                if permissions.screenRecording && permissions.inputControl {
+                    Button("Continue") { setupGuide.stop(); page = .devices }.buttonStyle(.macPrimary)
+                } else {
+                    Button("Finish later") { setupGuide.stop(); page = .devices }
+                }
+            }
+        }
+    }
+
+    private static func setupTitle(_ step: PermissionSetupStep) -> String {
+        switch step {
+        case .localNetwork: return "Local Network"
+        case .deviceControl: return InputInjector.permissionSettingsName
+        case .phoneKeyboard: return "Automatic phone keyboard"
+        case .screenRecording: return "Screen Recording"
+        }
     }
 
     private func recheckLocalNetwork() {

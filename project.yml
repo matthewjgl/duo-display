@@ -152,6 +152,7 @@ targets:
     sources:
       - MacTests
       - Mac/InputInjector.swift
+      - Mac/PermissionSetup.swift
       - Mac/KeyboardFocusMonitor.swift
       - Mac/PublicDisplayArrangement.swift
       - iOS/TrackpadSpeedControl.swift

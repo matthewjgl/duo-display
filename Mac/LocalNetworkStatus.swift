@@ -8,6 +8,8 @@ import SwiftUI
 enum LocalNetworkStatus: Equatable {
     case unknown
     case checking
+    /// Bonjour browsing ran without a policy denial, which macOS reports when Local Network is off.
+    case allowed
     case available
     case connected
     case denied
@@ -17,6 +19,7 @@ enum LocalNetworkStatus: Equatable {
         switch self {
         case .unknown: return "Not yet verified"
         case .checking: return "Checking local discovery…"
+        case .allowed: return "Allowed"
         case .available: return "Local discovery working"
         case .connected: return "Local connection working"
         case .denied: return "Local discovery blocked by macOS"
@@ -29,6 +32,8 @@ enum LocalNetworkStatus: Equatable {
             return "No nearby device responded to this check. This does not mean permission was denied. To test Wi-Fi connectivity, open SideExtend on a phone on the same network."
         case .checking:
             return "Checking Bonjour without interrupting your display session."
+        case .allowed:
+            return "macOS lets SideExtend look for devices on your network. Open SideExtend on your iPhone on the same Wi-Fi to connect."
         case .available:
             return "A device was discovered on a network interface. This verifies discovery, not pairing or a display connection."
         case .connected:
@@ -46,7 +51,7 @@ struct LocalNetworkPermissionRow: View {
     let openSettings: () -> Void
     private var symbol: String {
         switch status {
-        case .available, .connected: return "checkmark.circle.fill"
+        case .allowed, .available, .connected: return "checkmark.circle.fill"
         case .denied: return "xmark.circle.fill"
         case .unavailable: return "exclamationmark.triangle.fill"
         default: return "questionmark.circle"
@@ -54,7 +59,7 @@ struct LocalNetworkPermissionRow: View {
     }
     private var color: Color {
         switch status {
-        case .available, .connected: return MacTheme.green
+        case .allowed, .available, .connected: return MacTheme.green
         case .denied: return .red
         case .unavailable: return .orange
         case .checking: return MacTheme.accent
@@ -95,8 +100,7 @@ private final class LocalNetworkBrowserCheck: LocalNetworkChecking {
             Task { @MainActor in state(value) }
         }
         b.browseResultsChangedHandler = { results, _ in
-            // Loopback-only results cannot establish LAN discovery. An empty list
-            // and .ready are deliberately not treated as permission grants.
+            // Loopback-only results cannot establish LAN discovery.
             let observed = results.contains { result in
                 result.interfaces.contains { $0.type != .loopback }
             }
@@ -167,7 +171,9 @@ final class LocalNetworkPermissionMonitor: ObservableObject {
         deadline = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled, let self, self.generation == token, self.probe != nil else { return }
-            self.finish(self.browserReady ? .unknown : .unavailable("Bonjour did not become ready before the check timed out."))
+            // macOS fails a denied browse with a policy error, so a browse that stays
+            // ready without one means Local Network access is allowed.
+            self.finish(self.browserReady ? .allowed : .unavailable("Bonjour did not become ready before the check timed out."))
         }
     }
 
