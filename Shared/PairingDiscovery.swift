@@ -217,6 +217,10 @@ final class PairingDiscovery: ObservableObject {
     }
 
     private var pairedAction: ((String) -> Void)?
+    /// Further addresses from a nearby pairing QR code, tried in turn when one is unreachable.
+    private var fallbackHosts: [String] = []
+    private var fallbackPort: NWEndpoint.Port?
+    private var fallbackName = ""
 
     @discardableResult
     func pair(with mac: NWBrowser.Result, name: String, onPaired: ((String) -> Void)? = nil) -> Bool {
@@ -226,6 +230,7 @@ final class PairingDiscovery: ObservableObject {
         }
         lastFailure = nil
         pairedAction = onPaired
+        fallbackHosts = []
         emptyHint?.cancel()
         start(NWConnection(to: mac.endpoint, using: .tcp), name: name, initiator: true)
         return true
@@ -240,8 +245,10 @@ final class PairingDiscovery: ObservableObject {
         lastFailure = nil
         pairedAction = onPaired
         emptyHint?.cancel()
-        let host = NWEndpoint.Host(invite.preferredHost(localAddresses: localAddresses))
-        start(NWConnection(to: .hostPort(host: host, port: port), using: .tcp), name: name, initiator: true)
+        let first = invite.preferredHost(localAddresses: localAddresses)
+        fallbackHosts = invite.hosts.filter { $0 != first }
+        fallbackPort = port; fallbackName = name
+        start(NWConnection(to: .hostPort(host: .init(first), port: port), using: .tcp), name: name, initiator: true)
         return true
     }
 
@@ -252,13 +259,21 @@ final class PairingDiscovery: ObservableObject {
         exchange.onPrompt = { [weak self] in self?.onApprovalNeeded?() }
         status = "Connecting for pairing…"
         exchange.onComplete = { [weak self] peer, _ in
+            self?.fallbackHosts = []
             let action = self?.pairedAction; self?.pairedAction = nil
             self?.status = "Paired securely."
             self?.exchange?.cancel(); self?.exchange = nil; self?.isPairing = false
             if self?.persistent == true { self?.recover() }
             action?(peer)
         }
-        exchange.onFailure = { [weak self] error in
+        exchange.onFailure = { [weak self, weak exchange] error in
+            if let self, exchange?.reachedPeer == false, let port = self.fallbackPort, !self.fallbackHosts.isEmpty {
+                let host = self.fallbackHosts.removeFirst()
+                self.exchange = nil
+                self.start(NWConnection(to: .hostPort(host: .init(host), port: port), using: .tcp), name: self.fallbackName, initiator: true)
+                return
+            }
+            self?.fallbackHosts = []
             self?.status = error.localizedDescription
             self?.lastFailure = self?.status
             self?.exchange = nil; self?.pairedAction = nil; self?.isPairing = false
@@ -268,7 +283,7 @@ final class PairingDiscovery: ObservableObject {
     }
 
     func cancelPairing() {
-        pairedAction = nil; exchange?.cancel(); exchange = nil; isPairing = false
+        fallbackHosts = []; pairedAction = nil; exchange?.cancel(); exchange = nil; isPairing = false
         status = "Pairing cancelled."; lastFailure = nil
     }
 

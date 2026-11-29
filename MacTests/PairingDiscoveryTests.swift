@@ -77,6 +77,22 @@ final class PairingDiscoveryTests: XCTestCase {
         for _ in 0..<250 where !macStarted { try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertTrue(macStarted, "The Mac must accept the directly dialed pairing connection. mac=\(mac.status) phone=\(phone.status)")
     }
+    func testUnreachableQRAddressFallsBackToTheNextOne() async throws {
+        let mac = PairingDiscovery(watchesPath: false)
+        let phone = PairingDiscovery(watchesPath: false)
+        defer { phone.cancelPairing(); mac.stop(); phone.stop() }
+        mac.advertise(name: "Duo QR fallback QA " + UUID().uuidString.prefix(8), persistent: true)
+        for _ in 0..<250 where mac.listenerPort == nil { try await Task.sleep(nanoseconds: 20_000_000) }
+        let port = try XCTUnwrap(mac.listenerPort)
+        // 192.0.2.1 is reserved for documentation and never answers.
+        let invite = try XCTUnwrap(LocalPairingInvite(name: "QA Mac", port: port, hosts: ["192.0.2.1", "127.0.0.1"]))
+        var macStarted = false
+        let watch = mac.$isPairing.sink { if $0 { macStarted = true } }
+        defer { watch.cancel() }
+        XCTAssertTrue(phone.pair(invite: invite, name: "QA Phone", localAddresses: ["192.0.2.50"]))
+        for _ in 0..<700 where !macStarted { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(macStarted, "After the first address is unreachable the phone must try the next. phone=\(phone.status)")
+    }
     func testPairingWindowClosesWithoutLeavingAnAdvertisedListener() async throws {
         let mac = PairingDiscovery(pairingWindow: 0.1)
         defer { mac.stop() }

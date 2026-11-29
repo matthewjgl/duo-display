@@ -7,9 +7,10 @@ import CryptoKit
 @MainActor
 final class PairingExchange {
     enum ExchangeError: LocalizedError {
-        case invalidMessage, disconnected, timeout, unsupportedVersion
+        case invalidMessage, disconnected, timeout, unsupportedVersion, unreachable
         var errorDescription: String? {
             switch self {
+            case .unreachable: return "Couldn’t reach the Mac on this network. Check that both devices are on the same Wi-Fi and that the Mac’s firewall isn’t blocking SideExtend."
             case .unsupportedVersion: return "Update SideExtend on both devices to pair securely. Existing trusted devices can still reconnect."
             case .timeout: return "Pairing timed out. Keep both apps open and try again."
             case .invalidMessage: return "Pairing verification failed. Cancel on both devices and try again on a trusted network."
@@ -38,6 +39,9 @@ final class PairingExchange {
     }
     private var expiry: Task<Void, Never>?
     private var precommitDeadline: Task<Void, Never>?
+    private var connectDeadline: Task<Void, Never>?
+    /// True once the network connection opened, so a later failure isn't reported as unreachable.
+    private(set) var reachedPeer = false
     private var material: SecurePairing.Material?
     private var peerID: String?
     var onPrompt: (() -> Void)?
@@ -76,6 +80,14 @@ final class PairingExchange {
                 guard let self, self.active else { return }
                 switch state {
                 case .ready:
+                    self.reachedPeer = true
+                    self.connectDeadline?.cancel()
+                    // The peer's commitment must follow promptly once the link is up.
+                    self.precommitDeadline = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        guard !Task.isCancelled, let self, self.peerCommitment == nil else { return }
+                        self.fail(ExchangeError.timeout)
+                    }
                     do {
                         // Never send a reveal (or accept v1 hello) before the
                         // peer's fixed commitment. No downgrade negotiation.
@@ -95,10 +107,11 @@ final class PairingExchange {
             guard !Task.isCancelled else { return }
             self?.fail(ExchangeError.timeout)
         }
-        precommitDeadline = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
-            guard !Task.isCancelled, let self, self.peerCommitment == nil else { return }
-            self.fail(ExchangeError.timeout)
+        // Opening the link can take a few seconds on Wi-Fi; a Mac that never answers is unreachable.
+        connectDeadline = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self, !self.reachedPeer else { return }
+            self.fail(ExchangeError.unreachable)
         }
         connection.start(queue: .main)
     }
@@ -182,7 +195,7 @@ final class PairingExchange {
             coordinator.cancelled = { [weak self] in self?.fail(ExchangeError.disconnected) }
             coordinator.completed = { [weak self] peer in
                 guard let self, self.active, let material = self.material else { return }
-                self.active = false; self.expiry?.cancel(); self.precommitDeadline?.cancel()
+                self.active = false; self.expiry?.cancel(); self.precommitDeadline?.cancel(); self.connectDeadline?.cancel()
                 // Finish the queued confirmation before the owner tears down the socket.
                 self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
                     Task { @MainActor in
@@ -203,7 +216,7 @@ final class PairingExchange {
 
     private func fail(_ error: Error) {
         guard active else { return }
-        active = false; expiry?.cancel(); precommitDeadline?.cancel(); connection.cancel()
+        active = false; expiry?.cancel(); precommitDeadline?.cancel(); connectDeadline?.cancel(); connection.cancel()
         if began { coordinator.cancel(message: error.localizedDescription) }
         onFailure?(error)
     }

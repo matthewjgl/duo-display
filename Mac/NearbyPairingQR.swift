@@ -29,6 +29,8 @@ struct NearbyPairingQRSheet: View {
                             .font(.caption).foregroundStyle(.secondary)
                         Text("This Mac's network address: \(invite.hosts.first ?? "unknown"). The iPhone's address in Settings → Wi-Fi → (i) should start with the same first three numbers.")
                             .font(.caption).foregroundStyle(.secondary)
+                        Text("If the iPhone says it can't reach this Mac, open System Settings → Network → Firewall → Options and make sure SideExtend is allowed and Block all incoming connections is off.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                 }

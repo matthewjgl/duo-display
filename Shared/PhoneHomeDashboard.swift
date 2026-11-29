@@ -429,7 +429,7 @@ struct PhoneHomeDashboard<Footer: View>: View {
         VStack(alignment: .leading, spacing: 10) {
             PhoneLaptopArt(violetWallpaper: true).frame(width: 84, height: 54)
             Text("Add your Mac").font(.phone(.title3, weight: .bold)).accessibilityAddTraits(.isHeader)
-            Text("Open SideExtend on your Mac, then scan the QR code in Remote Control or choose a nearby Mac.")
+            Text("Open SideExtend on your Mac and choose it under Nearby Macs, or scan the pairing QR code from Devices on the Mac.")
                 .font(.phone(.subheadline))
                 .foregroundColor(PhoneHomeStyle.secondary)
                 .fixedSize(horizontal: false, vertical: true)
