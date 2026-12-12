@@ -11,6 +11,16 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 class FeedChecks(unittest.TestCase):
+    def test_frozen_sources_can_generate_the_whole_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'source'
+            hashes = release.freeze_source(source)
+            subprocess.run(['xcodegen', 'generate'], cwd=source, check=True)
+            self.assertTrue((source / 'OpenSidecar.xcodeproj/project.pbxproj').is_file())
+            self.assertTrue(all(release.sha(source / name) == digest for name, digest in hashes.items()))
+            self.assertFalse((source / 'website').exists())
+            self.assertFalse((source / '.env').exists())
+
     def test_public_relay_accepts_exact_secure_route(self):
         for url in ('wss://relay.example.com/v1/relay', 'wss://relay.example.com:443/v1/relay'):
             self.assertEqual(release.remote_relay_url(url), url)

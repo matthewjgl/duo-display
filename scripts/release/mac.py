@@ -61,20 +61,24 @@ def archive_frozen_source(out, source_hashes, destination):
         run('ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(source), str(destination))
 
 
-def create_disk_image(stage, destination, volume):
+def create_disk_image(stage, destination, volume, finder_layout=False):
     # Avoid folder-image creation's automatic mount/unmount cycle, which can be
     # vetoed by unrelated Disk Arbitration clients. Build HFS+ directly, then
     # inspect a privately mounted writable copy before producing a normal UDIF
     # compressed DMG readable by both supported Mac deployment targets.
     with tempfile.TemporaryDirectory(prefix='sideextend-image-') as tmp:
+        if finder_layout:
+            installer_layout('stage', stage, volume)
         raw = Path(tmp) / 'source.dmg'
+        # Tell Finder to open the installer window when the user mounts the DMG.
+        open_folder = ['-hfs-openfolder', str(stage)] if finder_layout else []
         run('hdiutil', 'makehybrid', '-hfs', '-hfs-volume-name', volume,
-            '-o', str(raw), str(stage))
+            *open_folder, '-o', str(raw), str(stage))
         writable = Path(tmp) / 'working.dmg'
         run('hdiutil', 'convert', str(raw), '-format', 'UDRW', '-o', str(writable))
         mount = Path(tmp) / 'mounted'
         mount.mkdir()
-        run('hdiutil', 'attach', '-readwrite', '-nobrowse', '-mountpoint', str(mount), str(writable))
+        run('hdiutil', 'attach', '-readwrite', '-nobrowse', '-noautoopen', '-mountpoint', str(mount), str(writable))
         try:
             # The HFS+ builder can synthesize FinderInfo on Mach-O helpers.
             # Remove only that packaging detritus, never the signature/ticket or
@@ -82,12 +86,29 @@ def create_disk_image(stage, destination, volume):
             for app in mount.glob('*.app'):
                 clear_finder_metadata(app)
                 run('codesign', '--verify', '--deep', '--strict', str(app))
-            run('/bin/sync')
+            if finder_layout:
+                installer_layout('write', mount, volume)
+                installer_layout('validate', mount, volume)
         finally:
-            # Only this private, newly created image is detached. Stale Disk
-            # Arbitration inventory clients must not prevent its cleanup.
-            run('hdiutil', 'detach', '-force', str(mount))
+            # A clean unmount flushes just this image. A system-wide sync can
+            # wait indefinitely for an unrelated external or network volume.
+            try:
+                run('hdiutil', 'detach', str(mount))
+            except subprocess.CalledProcessError:
+                # An inventory client can hold the private mount open. Clean
+                # it up, but do not ship an image that required a forced eject.
+                run('hdiutil', 'detach', '-force', str(mount))
+                raise
         run('hdiutil', 'convert', str(writable), '-format', 'UDZO', '-o', str(destination))
+
+
+def installer_layout(step, root, volume):
+    """Finder window metadata, written with release-only Python packages."""
+    python = ROOT / 'build/release-tools/bin/python'
+    if not python.is_file():
+        raise RuntimeError('Installer layout tools are missing. Set them up with: /usr/bin/python3 -m venv '
+                           'build/release-tools && build/release-tools/bin/pip install -r scripts/release/requirements-dmg.txt')
+    run(str(python), '-I', str(Path(__file__).with_name('dmg_layout.py')), step, str(root), volume)
 
 
 def clear_finder_metadata(app):
@@ -213,18 +234,10 @@ def remote_relay_url(value):
     raise argparse.ArgumentTypeError('Use wss://<public hostname>/v1/relay on HTTPS port 443')
 
 
-def prepare(args):
-    if not args.remote_relay:
-        print('No default relay configured. A fresh Mac install will need a relay address for Away from Home.', file=sys.stderr)
-    check_increasing_build(args.build)
-    out = ROOT / 'build/releases' / f'{args.version}-{args.build}'
-    if out.exists():
-        raise RuntimeError(f'{out} already exists. Resume notarization with the recorded request ID; do not overwrite a frozen candidate.')
-    out.mkdir(parents=True)
-    source = out / 'source'
+def freeze_source(source):
     source.mkdir()
     # Include only explicit app/build sources; exclude working notes, .env, websites and artifacts.
-    paths = ['Mac', 'MacReceiver', 'Shared', 'iOS', 'iOSWidget', 'MacTests', 'project.yml', 'LICENSE']
+    paths = ['Mac', 'MacReceiver', 'Shared', 'iOS', 'iOSWidget', 'iOSShare', 'MacTests', 'iOSUITests', 'project.yml', 'LICENSE']
     hashes = {}
     for name in paths:
         p = ROOT / name
@@ -239,6 +252,19 @@ def prepare(args):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f, target)
             hashes[str(rel)] = sha(target)
+    return hashes
+
+
+def prepare(args):
+    if not args.remote_relay:
+        print('No default relay configured. A fresh Mac install will need a relay address for Away from Home.', file=sys.stderr)
+    check_increasing_build(args.build)
+    out = ROOT / 'build/releases' / f'{args.version}-{args.build}'
+    if out.exists():
+        raise RuntimeError(f'{out} already exists. Resume notarization with the recorded request ID; do not overwrite a frozen candidate.')
+    out.mkdir(parents=True)
+    source = out / 'source'
+    hashes = freeze_source(source)
     save(out / 'source-sha256.json', hashes)
     snapshot = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
     metadata = {'version': args.version, 'build': args.build, 'team': TEAM, 'brand': 'SideExtend',
@@ -332,7 +358,7 @@ def finish_notarization(out, profile):
             if not (stage / 'Applications').is_symlink():
                 (stage / 'Applications').symlink_to('/Applications')
             (stage / 'LICENSE').write_bytes((source / 'LICENSE').read_bytes())
-            create_disk_image(stage, dmg, product)
+            create_disk_image(stage, dmg, product, finder_layout=metadata.get('brand') == 'SideExtend')
             run('codesign', '--sign', IDENTITY, '--timestamp', str(dmg))
         notarize(dmg, out / f'{scheme}-dmg-notary', profile)
         run('xcrun', 'stapler', 'staple', str(dmg))

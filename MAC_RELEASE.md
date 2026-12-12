@@ -23,6 +23,27 @@ or distributes a build when a commit is pushed.
 
 ## Prepare an explicit release
 
+Set up the installer tools once in the checkout used for packaging. They
+generate Finder metadata and a two-resolution background outside the app.
+
+```sh
+/usr/bin/python3 -m venv build/release-tools
+build/release-tools/bin/python -m pip install -r scripts/release/requirements-dmg.txt
+build/release-tools/bin/python -m unittest discover -s scripts/release -p 'test_*.py'
+```
+
+Before publishing, open each signed DMG normally in Finder. Confirm the
+installer window opens with the correct title, background, app on the left,
+Applications on the right and readable labels. Check the actual Applications
+link and the mounted app's signature, notarization and version. To verify
+the mounted layout, run the following for each product, using the name
+`SideExtend` or `SideExtend Receiver`.
+
+```sh
+product=SideExtend
+build/release-tools/bin/python scripts/release/dmg_layout.py validate "/Volumes/$product" "$product"
+```
+
 Choose a new `x.y.z` version and an increasing Apple-valid build number.
 
 ```sh
