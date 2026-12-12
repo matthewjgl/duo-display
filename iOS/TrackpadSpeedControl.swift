@@ -1,11 +1,20 @@
 import SwiftUI
 
+/// Seven speed levels. The trackpad by default; the phone's own mouse uses
+/// the same control with its own saved level.
 struct TrackpadSpeedControl: View {
-    @AppStorage(TrackpadSpeed.defaultsKey) private var level = TrackpadSpeed.defaultLevel
+    @AppStorage private var level: Int
+    private let title: String
+    private let levelName: String
+    init(defaultsKey: String = TrackpadSpeed.defaultsKey, title: String = "Pointer speed", levelName: String = "Trackpad speed") {
+        _level = AppStorage(wrappedValue: TrackpadSpeed.defaultLevel, defaultsKey)
+        self.title = title
+        self.levelName = levelName
+    }
     var body: some View {
         VStack(spacing:8) {
             HStack(alignment:.firstTextBaseline) {
-                Text("Pointer speed · \(TrackpadSpeed.normalized(level)) of 7").font(.subheadline)
+                Text("\(title) · \(TrackpadSpeed.normalized(level)) of 7").font(.subheadline)
                     .fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:12)
                 Button { level = TrackpadSpeed.defaultLevel } label: {
@@ -13,12 +22,12 @@ struct TrackpadSpeedControl: View {
                         .fixedSize(horizontal:false,vertical:true)
                         .frame(minWidth:44,minHeight:44).contentShape(Rectangle())
                 }.disabled(TrackpadSpeed.normalized(level) == TrackpadSpeed.defaultLevel)
-                    .accessibilityLabel("Reset pointer speed to default level 4")
+                    .accessibilityLabel("Reset \(title.lowercased()) to default level 4")
             }
             HStack {
-                Image(systemName:"tortoise.fill").accessibilityLabel("Slower pointer speed")
+                Image(systemName:"tortoise.fill").accessibilityLabel("Slower \(title.lowercased())")
                 Spacer()
-                Image(systemName:"hare.fill").accessibilityLabel("Faster pointer speed")
+                Image(systemName:"hare.fill").accessibilityLabel("Faster \(title.lowercased())")
             }
             .font(.system(size:22,weight:.medium)).foregroundStyle(.secondary)
             .frame(height:28)
@@ -48,7 +57,7 @@ struct TrackpadSpeedControl: View {
                     .frame(minWidth:44,maxWidth:.infinity,minHeight:48)
                     .contentShape(Rectangle())
             }.buttonStyle(.plain)
-                .accessibilityLabel("Trackpad speed, level \(item) of 7")
+                .accessibilityLabel("\(levelName), level \(item) of 7")
                 .accessibilityAddTraits(item == TrackpadSpeed.normalized(level) ? .isSelected : [])
         }
     }

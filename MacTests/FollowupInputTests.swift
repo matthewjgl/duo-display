@@ -2,6 +2,17 @@ import XCTest
 import CoreGraphics
 
 final class RemoteBitrateRecoveryTests: XCTestCase {
+    func testDirectDesktopStartsAtTheRequestedRateAndStillReactsToCongestion() {
+        for cap in [350_000, 10_000_000, 18_000_000] {
+            var recovery = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+            XCTAssertEqual(recovery.target(cap), cap)
+            XCTAssertNil(recovery.receiverFeedback(median: 69, p95: 105, base: cap, now: 1))
+            let reduced = recovery.receiverFeedback(median: 350, p95: 450, base: cap, now: 2)
+            XCTAssertEqual(reduced, min(cap, max(500_000, cap / 2)))
+            XCTAssertNil(recovery.recover(base: cap, now: 8))
+        }
+    }
+
     func testConsecutivePressureReducesRateAndOnlyQuietPeriodsRestoreIt() {
         var recovery = RemoteBitrateRecovery()
         let cap = 6_000_000
@@ -133,9 +144,9 @@ final class MacConnectionOptionsTests: XCTestCase {
         XCTAssertEqual(rows.count,2); XCTAssertEqual(rows.last?.action,.pair("new"))
         XCTAssertEqual(rows.last?.title,"Pair & Connect")
     }
-    func testRememberedMacConnectRefreshesWithoutRePairingByName() {
+    func testOfflineRememberedMacDoesNotHideANewNearbyMacWithTheSameName() {
         let rows = MacConnectionOption.make(remembered:[peer],available:[],nearby:[.init(token:"near",name:"My Mac")])
-        XCTAssertEqual(rows.count,1); XCTAssertEqual(rows[0].action,.connect("mac"))
+        XCTAssertEqual(rows.map(\.action), [.connect("mac"), .pair("near")])
         XCTAssertTrue(rows[0].detail.contains("refresh"))
     }
     func testTrustedRouteWinsAndDuplicatePairingIsRemoved() {
@@ -352,6 +363,31 @@ final class RemoteKeyboardTests: XCTestCase {
 }
 
 final class KeyboardZoomViewportTests:XCTestCase {
+    func testRemoteDesktopShowsTheWholeMacAndMapsOnlyThePicture() throws {
+        let state = RemoteViewportState()
+        state.prepare(session: Data([9]), fitDesktop: true)
+        let phone = CGRect(x: 0, y: 0, width: 440, height: 956)
+        let wide = CGSize(width: 2810, height: 1816)
+        let content = DisplayViewMapping.unit
+        let original = try XCTUnwrap(state.videoRect(video: wide, content: content, in: phone))
+        XCTAssertEqual(original.width, phone.width, accuracy: 0.001)
+        XCTAssertEqual(original.midY, phone.midY, accuracy: 0.001)
+        XCTAssertNil(ReceiverViewport.normalized(.zero, in: original, inside: content))
+        XCTAssertEqual(ReceiverViewport.normalized(CGPoint(x: original.maxX, y: original.minY),
+                                                   in: original, inside: content), CGPoint(x: 1, y: 0))
+        state.pinch(2, from: CGPoint(x: 220, y: 478), to: CGPoint(x: 220, y: 478),
+                    video: wide, content: content, in: phone)
+        XCTAssertTrue(state.canPan(video: wide, content: content, in: phone))
+        state.updatePanel(size: phone.size)
+        state.updatePanel(size: CGSize(width: 956, height: 440))
+        XCTAssertEqual(state.videoRect(video: wide, content: content, in: phone), original)
+        let native = CGSize(width: 1320, height: 2868)
+        XCTAssertEqual(state.videoRect(video: native, content: content, in: phone), phone)
+        state.prepare(session: Data([10]), fitDesktop: false)
+        XCTAssertGreaterThan(try XCTUnwrap(state.videoRect(video: wide, content: content, in: phone)).width,
+                             phone.width, "Second Display keeps its existing framing")
+    }
+
     func testFreshTouchRequiresPictureButAReleaseMayClampToTheEdge() {
         let fit = CGRect(x: 0, y: 310, width: 390, height: 219)
         let margin = CGPoint(x: fit.midX, y: fit.minY - 10)
@@ -609,9 +645,9 @@ final class KeyboardZoomViewportTests:XCTestCase {
         XCTAssertTrue(state.manuallyZoomed)
     }
 
-    func testDeskPaneCanRevealPointerNearBothCroppedEdges() throws {
+    func testCroppedPaneCanRevealPointerNearBothCroppedEdges() throws {
         for panel in [CGSize(width: 1000, height: 750), CGSize(width: 872, height: 600)] {
-            let pane = DeskLayoutPlan.make(size: panel, insets: (0, 0, 0, 0), video: panel).video
+            let pane = CGRect(x: 0, y: 0, width: panel.width, height: (panel.height * 0.5).rounded())
             let bounds = CGRect(origin: .zero, size: pane.size)
             let state = RemoteViewportState()
             state.updatePanel(size: bounds.size)

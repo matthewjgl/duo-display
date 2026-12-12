@@ -35,7 +35,7 @@ struct CheckForUpdatesView: View {
 
 /// Compact navigation keeps the device list separate from persistent preferences.
 enum DuoMacPage: String, CaseIterable, Identifiable {
-    case devices = "Displays", picture = "Streaming", remote = "Remote Control", app = "Preferences", permissions = "Permissions"
+    case devices = "Devices", picture = "Streaming", remote = "Remote Control", app = "Preferences", permissions = "Permissions"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -48,7 +48,7 @@ enum DuoMacPage: String, CaseIterable, Identifiable {
     }
     var subtitle: String {
         switch self {
-        case .devices: return "Connect a device. Make room for what’s next."
+        case .devices: return "Pair nearby devices and manage displays."
         case .picture: return "Fine-tune your connected displays."
         case .remote: return "Use this Mac’s screens from your phone, away from home."
         case .app: return "Make SideExtend fit your workflow."

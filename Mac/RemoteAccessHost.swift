@@ -11,7 +11,7 @@ import ScreenCaptureKit
 /// Off by default. When on, the Mac keeps one outbound mailbox per trusted,
 /// remote-enabled phone on the configured rendezvous service. A sealed,
 /// fresh, non-replayed `connect` signal from that phone starts ONE session:
-/// MacSender in `.remote` mode (existing monitors, no virtual display) dials a
+/// MacSender in `.remote` mode dials a
 /// local loopback port whose bytes are spliced to the phone — directly when a
 /// candidate answers, else through the opaque relay. The phone's TLS listener
 /// still authenticates the pair key with the forward-secret remote suite; the
@@ -36,7 +36,7 @@ final class RemoteAccessHost: ObservableObject {
     @Published private(set) var widgetSnapshotsEnabled: Bool
     @Published private(set) var mailboxStates: [String: String] = [:]
     let curtain = PrivacyCurtain()
-    var onApprovalNeeded: (() -> Void)?
+    private var phoneDesktopPrivacy = PhoneDesktopPrivacy.ready
 
     private let defaults: UserDefaults
     let bundledRelay = RemoteAccess.Server.bundledRelay()
@@ -59,6 +59,7 @@ final class RemoteAccessHost: ObservableObject {
         disabledPeers = Set(defaults.stringArray(forKey: Self.disabledPeersKey) ?? [])
         widgetSnapshotsEnabled = defaults.bool(forKey: Self.widgetSnapshotsKey)
         curtain.onDisengaged = { [weak self] reason in
+            self?.phoneDesktopPrivacy.curtainDismissed()
             self?.objectWillChange.send()
             self?.sender?.sendPrivacyState(on: false, message: reason)
         }
@@ -79,7 +80,8 @@ final class RemoteAccessHost: ObservableObject {
             },
             availability: Self.availability,
             startStream: { [weak self] request, events in self?.startSender(request, events) ?? .init(stop: {}) },
-            trackpadAvailability: Self.trackpadAvailability))
+            trackpadAvailability: Self.trackpadAvailability,
+            previewPort: { TrustedConnections.shared.listeningPort(for: $0) }))
         coordinator.onChange = { [weak self] in self?.syncFromCoordinator() }
         coordinator.setEnabled(enabled)
     }
@@ -119,10 +121,10 @@ final class RemoteAccessHost: ObservableObject {
                              _ events: RemoteHostCoordinator.StreamEvents) -> RemoteHostCoordinator.Handle {
         let sender = MacSender(transport: .tcp(request.endpoint), name: request.peer.name,
                                mode: request.mode == .secondDisplay ? .extend : .remote, quality: .remote(for: nil),
-                               displaySerial: SenderController.displaySerial(for: "remote-extend:" + request.peer.id))
+                               displaySerial: SenderController.displaySerial(for: "remote-extend:" + request.peer.id),
+                               remoteWireMode: request.mode, localDesktop: request.localDesktop)
         sender.requiredPairedPeer = (request.peer.id, TrustedConnections.identity(localID, request.peer.id))
         sender.remoteSessionNonce = request.nonce
-        sender.remoteWireMode = request.mode
         sender.pairedWiFiEndpoint = request.endpoint
         let attempt = request.attempt
         // Asynchronous MainActor callbacks: bind each to THIS sender and attempt.
@@ -131,13 +133,19 @@ final class RemoteAccessHost: ObservableObject {
             return RemoteHostCoordinator.acceptsControl(fromCurrentStream: self.sender === s, requestAttempt: attempt,
                                                         activeAttempt: self.coordinator.active?.attempt)
         }
+        phoneDesktopPrivacy = .ready
+        sender.onPhoneDesktopChange = { [weak self, weak sender] active in
+            guard let self, current(sender),
+                  let on = self.phoneDesktopPrivacy.desktopChanged(active: active) else { return }
+            self.applyPrivacy(on)
+        }
         sender.onPrivacyRequest = { [weak self, weak sender] on in
             guard let self, current(sender) else { Log.info("stale privacy request ignored"); return }
             self.setPrivacy(on)
         }
         sender.onRemoteStreamEstablished = events.established
         sender.onDisconnected = { events.ended("The phone stayed disconnected.") }
-        sender.onPeerClosed = { events.ended("The phone closed the session.") }
+        sender.onPeerClosed = { _ in events.ended("The phone closed the session.") }
         if request.mode == .trackpad {
             sender.onPeerSleeping = { events.ended("The phone was locked.") }
         }
@@ -201,6 +209,7 @@ final class RemoteAccessHost: ObservableObject {
         refresh()
     }
     func refresh() { coordinator.refresh() }
+    func announceSleep() { sender?.announceRemoteHostSleep() }
     func recoverRelayReachability() { coordinator.recoverRelayReachability() }
     func requestFromTrustedLAN(_ peer: String, request: TrustedConnections.RemoteRequest) -> TrustedConnections.RemoteReply {
         var reply = coordinator.handleLocal(peer, request: request)
@@ -256,7 +265,8 @@ final class RemoteAccessHost: ObservableObject {
             return CGDisplayIsActive(id) != 0 && CGDisplayIsAsleep(id) == 0 && CGDisplayVendorNumber(id) != 0x5043
         }
         do {
-            let content = try await SCShareableContent.current
+            let policy = await RemoteCapture.policy()
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard stillAllowed() else { return .failure(.init("Snapshot access changed on the Mac. Try again.")) }
             let displays = content.displays.filter(awakePhysicalDisplay)
             guard let display = displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? displays.first,
@@ -268,7 +278,8 @@ final class RemoteAccessHost: ObservableObject {
             config.width = max(1, Int((Double(display.width) * scale).rounded()))
             config.height = max(1, Int((Double(display.height) * scale).rounded()))
             config.showsCursor = false
-            let filter = SCContentFilter(display: display, excludingWindows: [])
+            RemoteCapture.excludeChildWindows(config)
+            let filter = try RemoteCapture.displayFilter(display, content: content, policy: policy)
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             let timestamp = Date()
             guard stillAllowed(), awakePhysicalDisplay(display) else {
@@ -339,6 +350,11 @@ final class RemoteAccessHost: ObservableObject {
     // MARK: Privacy Screen
 
     func setPrivacy(_ on: Bool) {
+        phoneDesktopPrivacy = .manual
+        applyPrivacy(on)
+    }
+
+    private func applyPrivacy(_ on: Bool) {
         objectWillChange.send()
         guard active != nil, sender?.isRemote == true else { sender?.sendPrivacyState(on: false, message: "Privacy Screen needs an active Remote Control session."); return }
         if on {
@@ -346,7 +362,7 @@ final class RemoteAccessHost: ObservableObject {
             let result = curtain.engage()
             sender?.sendPrivacyState(on: curtain.engaged, message: result)
         } else {
-            curtain.disengage(reason: "Turned off from the phone")
+            curtain.disengage(reason: "Privacy Screen is off.")
         }
     }
 
@@ -387,7 +403,6 @@ final class RemoteAccessHost: ObservableObject {
             let session = RemoteQRPairingSession(.init(server: server, tag: invite.relayTag, role: .mac(prepared),
                                                        ownID: localID, name: name, coordinator: .shared,
                                                        canRearm: { Date() < expires }))
-            session.onPrompt = { [weak self] in self?.onApprovalNeeded?() }
             session.onComplete = { [weak self] peer in
                 guard let self else { return }
                 self.setPeer(peer, allowed: true)

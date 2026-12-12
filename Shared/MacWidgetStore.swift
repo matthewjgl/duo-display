@@ -56,11 +56,20 @@ final class MacWidgetStore {
     var screenPreviewsOn: Bool { settings.bool(forKey: MacHomeWidgetState.showScreenKey) }
     var stored: MacHomeWidgetState? { MacHomeWidgetState.load(from: defaults) }
 
+    /// The stored screen picture, only while it belongs to `peer`.
+    func picture(for peer: String?) -> MacScreenPicture? {
+        guard let peer, let state = stored, state.peerID == peer else { return nil }
+        return MacScreenPreview.picture(for: state, in: directory)
+    }
+
     /// Saves `state` if it changed, deletes every picture it does not show,
     /// and reloads the widgets after a change. Safe to repeat.
     func write(_ state: MacHomeWidgetState?) {
         let current = stored
-        if current?.peerID != state?.peerID || current?.token != state?.token { generation += 1 }
+        if current?.peerID != state?.peerID || current?.token != state?.token {
+            generation += 1
+            refreshJob = nil
+        }
         let changed = current != state
         if changed { MacHomeWidgetState.save(state, to: defaults) }
         if let directory { MacScreenPreview.prune(directory, keeping: state?.previewFileName) }
@@ -74,9 +83,10 @@ final class MacWidgetStore {
         write(nil)
     }
 
-    /// The setting changed. Turning it off deletes every picture.
     func setScreenPreviews(_ on: Bool) {
+        if on, stored?.screenPreviews == true { return }
         generation += 1
+        refreshJob = nil
         guard var state = stored else { return write(nil) }
         state.screenPreviews = on
         if !on { state.preview = nil }

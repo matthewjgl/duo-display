@@ -24,12 +24,28 @@ final class TrustedConnections: ObservableObject {
     private var retryableRejection: (String) -> Bool = { _ in false }
     static let receiverDiscoveryPending = "Phone discovery is still pending. Keep both apps open and retry."
     @Published private(set) var serverStatus = "No paired-Mac service started"
-    private var listeners: [String: NWListener] = [:]
-    /// Phones whose pair-derived direct port was busy; their listener uses any free port.
-    private var directPortTaken: Set<String> = []
+    /// One authenticated listener per paired phone. A refresh keeps it while it
+    /// still matches the phone's key and signed advertisement, so requests in
+    /// flight survive foreground returns and network path changes.
+    private struct PeerListener {
+        let listener: NWListener
+        let key: SymmetricKey
+        let advertisement: Data
+        let onPairPort: Bool
+        var registrationLost = false
+    }
+    private var listeners: [String: PeerListener] = [:]
+    /// Retired pair-port listeners whose socket has not closed yet. Binding the
+    /// same port before `.cancelled` fails with EADDRINUSE.
+    private var closing: [String: NWListener] = [:]
+    /// Phones whose pair-derived port is held by another socket. They are served
+    /// on any free port (Bonjour only) until a probe finds the pair port free.
+    private var pairPortBlocked: Set<String> = []
+    private var pairPortProbe: Task<Void, Never>?
+    private let pairPortRetry: TimeInterval
     private var browser: BonjourBrowser?
     private var request: NWConnection?
-    private var candidates: [NWConnection] = []
+    private var candidates: [(peer: String, connection: NWConnection)] = []
     private var receiver: StreamReceiver?
     private var linkObservation: AnyCancellable?
     private var hasStreamed = false
@@ -42,6 +58,7 @@ final class TrustedConnections: ObservableObject {
         /// The interface the authenticated request arrived on, for the Mac's link report.
         var interface: NWInterface.InterfaceType?
         var mode: RemoteAccess.Mode = .desktop
+        var streamOnControl = false
     }
     struct RemoteReply {
         let error: String?
@@ -49,10 +66,14 @@ final class TrustedConnections: ObservableObject {
         var status = MacStatusReport()
         /// The phone's measured round trip from proof to reply. Never sent.
         var latencyMs: Double?
+        /// Local handoff only. This runs after the acceptance reply is written.
+        var attachWiFiStream: (@MainActor @Sendable (NWConnection) -> Void)?
+        var controlStream: NWConnection?
         var object: [String: Any] {
             var response: [String: Any] = ["accepted": error == nil]
             if let error { response["message"] = error }
             if let relay { response["relay"] = relay.text }
+            if attachWiFiStream != nil { response["wifiStreamOnControlV1"] = true }
             if let battery = status.battery { response["battery"] = battery.percent; response["charging"] = battery.charging }
             switch status.link {
             case .ethernet: response["link"] = "ethernet"
@@ -111,6 +132,7 @@ final class TrustedConnections: ObservableObject {
     private let preferences: UserDefaults
     private let erase: (String) throws -> Void
     private let requestTimeout: TimeInterval
+    private let publishService: (NWListener, NWListener.Service) -> Void
 
     private let ownID: String
     private let lookup: (String) throws -> SymmetricKey?
@@ -120,21 +142,26 @@ final class TrustedConnections: ObservableObject {
          peers: @escaping () -> [String] = { UserDefaults.standard.stringArray(forKey: "duo.securePeers.v1") ?? [] },
          preferences: UserDefaults = .standard,
          requestTimeout: TimeInterval = 15,
-         erase: @escaping (String) throws -> Void = { try SecurePairingKeyStore.remove(peerID: $0) }) {
+         erase: @escaping (String) throws -> Void = { try SecurePairingKeyStore.remove(peerID: $0) },
+         pairPortRetry: TimeInterval = 2,
+         publishService: @escaping (NWListener, NWListener.Service) -> Void = { $0.service = $1 }) {
         self.ownID = ownID; self.lookup = lookup; self.peers = peers
         self.preferences = preferences; self.erase = erase
         self.requestTimeout = max(0.05, min(15, requestTimeout))
+        self.pairPortRetry = max(0.01, min(30, pairPortRetry))
+        self.publishService = publishService
         self.allowTrustedPhones = preferences.object(forKey: "duo.allowTrustedPhones.v1") as? Bool ?? true
         refreshRecords()
     }
     deinit {
-        listeners.values.forEach { $0.cancel() }; candidates.forEach { $0.cancel() }
+        listeners.values.forEach { $0.listener.cancel() }; closing.values.forEach { $0.cancel() }
+        candidates.forEach { $0.connection.cancel() }; pairPortProbe?.cancel()
         request?.cancel(); pathMonitor?.cancel()
         recovery?.cancel(); retry?.cancel(); intentRetry?.cancel()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
     func listeningPort(for peer: String) -> NWEndpoint.Port? {
-        guard let listener = listeners[peer], case .ready = listener.state,
+        guard let listener = listeners[peer]?.listener, case .ready = listener.state,
               let port = listener.port, port.rawValue != 0 else { return nil }
         return port
     }
@@ -235,9 +262,11 @@ final class TrustedConnections: ObservableObject {
     }
     func resumeAfterWake() { suspended = false; recoverAfterEnvironmentChange() }
     private func stopServers() {
-        listeners.values.forEach { $0.cancel() }; listeners = [:]
-        candidates.forEach { $0.cancel() }; candidates = []
+        Array(listeners.keys).forEach(retire)
+        candidates.forEach { $0.connection.cancel() }; candidates = []
+        pairPortProbe?.cancel(); pairPortProbe = nil; pairPortBlocked = []
     }
+    private func isCurrent(_ server: NWListener, for peer: String) -> Bool { listeners[peer]?.listener === server }
     func shutdown() {
         finishConnectIntent()
         lifecycleActive = false
@@ -252,6 +281,7 @@ final class TrustedConnections: ObservableObject {
         catch { didRevoke(peer); status = "Access revoked locally. Keychain removal failed; unlock and retry removal." }
     }
     private func didRevoke(_ peer: String) {
+        preferences.removeObject(forKey: Self.directHostsKey(peer))
         if awaitingPairedMac == peer { fail(generation, message: "Pairing revoked. Approve a new pairing on both devices to reconnect.") }
         refreshRecords(); onRevoked?(peer)
         if selectedMac == peer || preferences.string(forKey: "duo.selectedPairedMac") == peer {
@@ -273,136 +303,279 @@ final class TrustedConnections: ObservableObject {
         }
     }
 
+    /// Brings the listeners in line with the current pairings. A listener stays
+    /// while it is starting or ready, uses the phone's current key, advertises the
+    /// current name and state, and is on its pair port (or that port is still held
+    /// elsewhere). Anything else is retired: revoked, disabled, rotated, failed.
     private func refreshServers() {
-        stopServers()
-        guard handler != nil else { return }
+        guard handler != nil else { stopServers(); return }
         guard allowTrustedPhones, !suspended else {
+            stopServers()
             serverStatus = "Trusted-phone connections are disabled or the Mac is asleep."
             return
         }
-        serverStatus = "No paired-Mac service registered; pair a phone first."
-        candidates.forEach { $0.cancel() }; candidates = []
+        var wanted: [String: SymmetricKey] = [:]
+        var keysUnavailable = false
         for peer in peers() {
-            do {
-                guard let key = try lookup(peer) else { continue }
-                let parameters = PairedTransport.parameters(key: key, identity: Self.identity(ownID, peer))
-                let direct = NWEndpoint.Port(rawValue: PairedTransport.directPort(ownID, peer))
-                let server = try direct.flatMap { directPortTaken.contains(peer) ? nil : try NWListener(using: parameters, on: $0) }
-                    ?? NWListener(using: parameters)
-                var txt = NWTXTRecord(); txt["mac"] = ownID; txt["phone"] = peer; txt["name"] = serveName
-                let state = availability() ?? "ready"
-                txt["state"] = state
-                txt["signature"] = Data(HMAC<SHA256>.authenticationCode(for: Self.advertisement(self.ownID, peer, serveName, state: state), using: key)).base64EncodedString()
-                server.service = .init(name: DeviceNameText.truncated(serveName + " " + String(peer.prefix(6)), maxBytes: 60),
-                                       type: Self.service, domain: PairingDiscovery.domain, txtRecord: txt)
-                server.newConnectionHandler = { [weak self, weak server] c in
-                    Task { @MainActor in
-                        guard let self, let server, self.allowTrustedPhones, !self.suspended,
-                              self.listeners[peer] === server, self.candidates.count < 8 else { c.cancel(); return }
-                        self.candidates.append(c)
-                        let expiry = Task { try? await Task.sleep(nanoseconds: 15_000_000_000); if !Task.isCancelled { c.cancel() } }
-                        c.stateUpdateHandler = { [weak self] state in
-                            if case .ready = state {
-                                Task { @MainActor in
-                                    defer { expiry.cancel(); c.cancel(); self?.candidates.removeAll { $0 === c } }
-                                    guard let self else { return }
-                                    do {
-                                        var challenge = PairingChallenge(now: Date())
-                                        try await Self.send(["nonce": challenge.nonce.base64EncodedString(), "mac": self.ownID, "name": self.serveName,
-                                                             "remoteControlV1": self.remoteHandler != nil,
-                                                             "widgetSnapshotV1": self.widgetSnapshotHandler != nil,
-                                                             "trackpadOnlyV1": self.remoteHandler != nil], on: c)
-                                        let message = try await Self.read(c)
-                                        var purpose = PairingChallenge.Purpose.connect
-                                        if let declared = message["purpose"] {
-                                            guard let text = declared as? String, let value = PairingChallenge.Purpose(rawValue: text),
-                                                  [.remoteStatus, .remoteDesktop, .remoteTrackpad, .widgetSnapshotV1].contains(value) else { throw RequestError.invalid }
-                                            purpose = value
-                                        }
-                                        guard let proofText = message["proof"] as? String, let proof = Data(base64Encoded: proofText),
-                                              challenge.verify(proof, key: key, purpose: purpose, macID: self.ownID, phoneID: peer, now: Date()) else { throw RequestError.invalid }
-                                        // Re-check current trust after TLS/challenge. A captured key from a
-                                        // retired listener must never authorize a revoked/disabled peer.
-                                        guard self.allowTrustedPhones, !self.suspended, self.listeners[peer] === server,
-                                              let current = try self.lookup(peer),
-                                              Self.sameKey(current, key) else { throw RequestError.invalid }
-                                        if purpose == .widgetSnapshotV1 {
-                                            guard let handler = self.widgetSnapshotHandler else { throw RequestError.invalid }
-                                            let reply = await handler(peer)
-                                            guard Date() < challenge.expiresAt,
-                                                  self.allowTrustedPhones, !self.suspended, self.listeners[peer] === server,
-                                                  let current = try self.lookup(peer), Self.sameKey(current, key) else { throw RequestError.invalid }
-                                            switch reply {
-                                            case .success(let snapshot):
-                                                try await Self.send(["bytes": snapshot.jpeg.count,
-                                                                     "capturedAt": snapshot.capturedAt.timeIntervalSince1970],
-                                                                    followedBy: snapshot.jpeg, on: c)
-                                            case .failure(let failure):
-                                                try await Self.send(["message": String(failure.message.prefix(200))], on: c)
-                                            }
-                                            return
-                                        }
-                                        if purpose == .remoteStatus {
-                                            guard let handler = self.remoteHandler else { throw RequestError.invalid }
-                                            let interface = c.currentPath?.availableInterfaces.first?.type
-                                            try await Self.send(handler(peer, .init(interface: interface)).object, on: c)
-                                            return
-                                        }
-                                        guard let port = message["port"] as? UInt16, let p = NWEndpoint.Port(rawValue: port),
-                                              case .hostPort(let host, _) = c.endpoint else { throw RequestError.invalid }
-                                        let endpoint = NWEndpoint.hostPort(host: host, port: p)
-                                        if purpose == .remoteDesktop || purpose == .remoteTrackpad {
-                                            guard let handler = self.remoteHandler,
-                                                  let nonce = (message["session"] as? String).flatMap({ Data(base64Encoded: $0) }),
-                                                  nonce.count == 16 else { throw RequestError.invalid }
-                                            let mode: RemoteAccess.Mode = purpose == .remoteTrackpad ? .trackpad : .desktop
-                                            try await Self.send(handler(peer, .init(desktop: (nonce, endpoint), mode: mode)).object, on: c)
-                                            return
-                                        }
-                                        guard let receiverID = message["receiver"] as? String, !receiverID.isEmpty else { throw RequestError.invalid }
-                                        let error = self.availability() ?? self.handler?(peer, receiverID, endpoint) ?? (self.handler == nil ? "Mac is unavailable." : nil)
-                                        Log.info("trusted request: verified peer; accepted=\(error == nil), retryable=\(error.map(self.retryableRejection) ?? false)")
-                                        try await Self.send(["accepted": error == nil, "message": error ?? "Starting the display…",
-                                                             "retryable": error.map(self.retryableRejection) ?? false], on: c)
-                                    } catch { /* Authentication or framing failure: close without starting capture. */ }
-                                }
-                            }
-                        }
-                        c.start(queue: .main)
-                    }
-                }
-                server.stateUpdateHandler = { [weak self, weak server] state in
-                    Task { @MainActor in
-                        guard let self, let server, self.listeners[peer] === server else { return }
-                        switch state {
-                        case .waiting(let error), .failed(let error):
-                            // Another process owns the pair-derived port: reopen at once on any free port.
-                            if case .posix(.EADDRINUSE) = error, self.directPortTaken.insert(peer).inserted {
-                                self.refreshServers(); return
-                            }
-                            self.serverStatus = DiscoveryGuidance.failure(error, on: .mac)
-                            self.scheduleServerRetry()
-                        default: break
-                        }
-                    }
-                }
-                server.serviceRegistrationUpdateHandler = { [weak self, weak server] change in
-                    Task { @MainActor in
-                        guard let self, let server, self.listeners[peer] === server else { return }
-                        switch change {
-                        case .add:
-                            self.retry?.cancel(); self.retry = nil; self.retryCount = 0
-                            self.serverStatus = "Paired-Mac Bonjour service registered."
-                        case .remove:
-                            self.serverStatus = "Paired-Mac Bonjour registration lost. Restoring discovery…"
-                            self.scheduleServerRetry()
-                        @unknown default: break
-                        }
-                    }
-                }
-                listeners[peer] = server; server.start(queue: .main)
-            } catch { serverStatus = "Saved pairing keys unavailable. Unlock the Mac; secure discovery will retry automatically."; scheduleServerRetry() }
+            do { if let key = try lookup(peer) { wanted[peer] = key } } catch { keysUnavailable = true }
         }
+        pairPortBlocked.formIntersection(wanted.keys)
+        for peer in Array(listeners.keys) where !keeps(peer, key: wanted[peer]) { retire(peer) }
+        var opened = false
+        for (peer, key) in wanted where listeners[peer] == nil {
+            // Wait for the old socket to close; `retire` refreshes again on `.cancelled`.
+            if closing[peer] != nil && !pairPortBlocked.contains(peer) { continue }
+            do { try open(peer, key: key); opened = true } catch { keysUnavailable = true }
+        }
+        if keysUnavailable {
+            serverStatus = "Saved pairing keys unavailable. Unlock the Mac; secure discovery will retry automatically."
+            scheduleServerRetry()
+        } else if opened || listeners.isEmpty {
+            serverStatus = "No paired-Mac service registered; pair a phone first."
+        }
+    }
+
+    private func signedAdvertisement(for peer: String) -> Data {
+        Self.advertisement(ownID, peer, serveName, state: availability() ?? "ready")
+    }
+
+    private func keeps(_ peer: String, key: SymmetricKey?) -> Bool {
+        guard let entry = listeners[peer], let key, Self.sameKey(entry.key, key), !entry.registrationLost,
+              entry.advertisement == signedAdvertisement(for: peer) else { return false }
+        switch entry.listener.state {
+        case .setup, .ready: return entry.onPairPort || pairPortBlocked.contains(peer)
+        default: return false
+        }
+    }
+
+    private func retire(_ peer: String) {
+        guard let entry = listeners.removeValue(forKey: peer) else { return }
+        candidates.removeAll { candidate in
+            guard candidate.peer == peer else { return false }
+            candidate.connection.cancel(); return true
+        }
+        let old = entry.listener
+        if case .cancelled = old.state { return }
+        if entry.onPairPort {
+            closing[peer] = old
+            old.stateUpdateHandler = { [weak self, weak old] state in
+                guard case .cancelled = state else { return }
+                Task { @MainActor in
+                    guard let self, let old, self.closing[peer] === old else { return }
+                    self.closing[peer] = nil
+                    self.refreshServers()
+                }
+            }
+        }
+        old.cancel()
+    }
+
+    /// Checks blocked pair ports with backoff and moves each phone back once its port is free.
+    private func watchPairPorts() {
+        guard pairPortProbe == nil else { return }
+        let firstDelay = pairPortRetry
+        pairPortProbe = Task { [weak self] in
+            var delay = firstDelay
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled, let blocked = self?.pairPortBlocked, let ownID = self?.ownID, !blocked.isEmpty else { break }
+                var freed: [String] = []
+                for peer in blocked {
+                    guard let port = NWEndpoint.Port(rawValue: PairedTransport.directPort(ownID, peer)) else { continue }
+                    if await Self.portIsFree(port) { freed.append(peer) }
+                }
+                guard let self, !Task.isCancelled else { return }
+                if !freed.isEmpty { self.pairPortBlocked.subtract(freed); self.refreshServers() }
+                if self.pairPortBlocked.isEmpty { break }
+                delay = min(delay * 2, 30)
+            }
+            if !Task.isCancelled { self?.pairPortProbe = nil }
+        }
+    }
+
+    /// Binds and releases the port with a bare TCP listener. Returns after the
+    /// probe's socket has closed, so the caller can bind the port next.
+    nonisolated static func portIsFree(_ port: NWEndpoint.Port) async -> Bool {
+        guard let probe = try? NWListener(using: .tcp, on: port) else { return false }
+        let queue = DispatchQueue(label: "DuoDisplay.pair-port-probe")
+        probe.newConnectionHandler = { $0.cancel() }
+        return await withCheckedContinuation { continuation in
+            let outcome = PortProbeOutcome(continuation)
+            probe.stateUpdateHandler = { state in
+                switch state {
+                case .ready: outcome.free = outcome.free ?? true; probe.cancel()
+                case .waiting, .failed: outcome.free = outcome.free ?? false; probe.cancel()
+                case .cancelled:
+                    probe.stateUpdateHandler = nil
+                    outcome.finish()
+                default: break
+                }
+            }
+            queue.asyncAfter(deadline: .now() + 2) { outcome.free = outcome.free ?? false; probe.cancel() }
+            probe.start(queue: queue)
+        }
+    }
+    /// Touched only on the probe's serial queue. Resumes its waiter exactly once.
+    private final class PortProbeOutcome: @unchecked Sendable {
+        var free: Bool?
+        private var waiter: CheckedContinuation<Bool, Never>?
+        init(_ waiter: CheckedContinuation<Bool, Never>) { self.waiter = waiter }
+        func finish() {
+            let pending = waiter; waiter = nil
+            pending?.resume(returning: free ?? false)
+        }
+    }
+
+    private func open(_ peer: String, key: SymmetricKey) throws {
+        let parameters = PairedTransport.parameters(key: key, identity: Self.identity(ownID, peer))
+        let pairPort = pairPortBlocked.contains(peer) ? nil : NWEndpoint.Port(rawValue: PairedTransport.directPort(ownID, peer))
+        let server = try pairPort.map { try NWListener(using: parameters, on: $0) } ?? NWListener(using: parameters)
+        var txt = NWTXTRecord(); txt["mac"] = ownID; txt["phone"] = peer; txt["name"] = serveName
+        let state = availability() ?? "ready"
+        txt["state"] = state
+        let advertisement = Self.advertisement(self.ownID, peer, serveName, state: state)
+        txt["signature"] = Data(HMAC<SHA256>.authenticationCode(for: advertisement, using: key)).base64EncodedString()
+        publishService(server, .init(name: DeviceNameText.truncated(serveName + " " + String(peer.prefix(6)), maxBytes: 60),
+                                     type: Self.service, domain: PairingDiscovery.domain, txtRecord: txt))
+        server.newConnectionHandler = { [weak self, weak server] c in
+            Task { @MainActor in
+                guard let self, let server, self.allowTrustedPhones, !self.suspended,
+                      self.isCurrent(server, for: peer), self.candidates.count < 8 else { c.cancel(); return }
+                self.candidates.append((peer, c))
+                let expiry = Task { try? await Task.sleep(nanoseconds: 15_000_000_000); if !Task.isCancelled { c.cancel() } }
+                c.stateUpdateHandler = { [weak self, weak c] state in
+                    guard let c else { return }
+                    switch state {
+                    case .ready:
+                        Task { @MainActor in
+                            var transferred = false
+                            defer {
+                                expiry.cancel()
+                                c.stateUpdateHandler = nil
+                                if !transferred { c.cancel() }
+                                self?.candidates.removeAll { $0.connection === c }
+                            }
+                            guard let self else { return }
+                            do {
+                                var challenge = PairingChallenge(now: Date())
+                                try await Self.send(["nonce": challenge.nonce.base64EncodedString(), "mac": self.ownID, "name": self.serveName,
+                                                     "remoteControlV1": self.remoteHandler != nil,
+                                                     "wifiStreamOnControlV1": self.remoteHandler != nil,
+                                                     "widgetSnapshotV1": self.widgetSnapshotHandler != nil,
+                                                     "trackpadOnlyV1": self.remoteHandler != nil], on: c)
+                                let message = try await Self.read(c)
+                                var purpose = PairingChallenge.Purpose.connect
+                                if let declared = message["purpose"] {
+                                    guard let text = declared as? String, let value = PairingChallenge.Purpose(rawValue: text),
+                                          [.remoteStatus, .remoteDesktop, .remoteTrackpad, .widgetSnapshotV1].contains(value) else { throw RequestError.invalid }
+                                    purpose = value
+                                }
+                                guard let proofText = message["proof"] as? String, let proof = Data(base64Encoded: proofText),
+                                      challenge.verify(proof, key: key, purpose: purpose, macID: self.ownID, phoneID: peer, now: Date()) else { throw RequestError.invalid }
+                                // Re-check current trust after TLS/challenge. A captured key from a
+                                // retired listener must never authorize a revoked/disabled peer.
+                                guard self.allowTrustedPhones, !self.suspended, self.isCurrent(server, for: peer),
+                                      let current = try self.lookup(peer),
+                                      Self.sameKey(current, key) else { throw RequestError.invalid }
+                                if purpose == .widgetSnapshotV1 {
+                                    guard let handler = self.widgetSnapshotHandler else { throw RequestError.invalid }
+                                    let reply = await handler(peer)
+                                    guard Date() < challenge.expiresAt,
+                                          self.allowTrustedPhones, !self.suspended, self.isCurrent(server, for: peer),
+                                          let current = try self.lookup(peer), Self.sameKey(current, key) else { throw RequestError.invalid }
+                                    switch reply {
+                                    case .success(let snapshot):
+                                        Log.info("widget snapshot: sending a new capture (\(snapshot.jpeg.count / 1024) KB)")
+                                        try await Self.send(["bytes": snapshot.jpeg.count,
+                                                             "capturedAt": snapshot.capturedAt.timeIntervalSince1970],
+                                                            followedBy: snapshot.jpeg, on: c)
+                                    case .failure(let failure):
+                                        Log.info("widget snapshot: declined — \(failure.message)")
+                                        try await Self.send(["message": String(failure.message.prefix(200))], on: c)
+                                    }
+                                    return
+                                }
+                                if purpose == .remoteStatus {
+                                    guard let handler = self.remoteHandler else { throw RequestError.invalid }
+                                    let interface = c.currentPath?.availableInterfaces.first?.type
+                                    try await Self.send(handler(peer, .init(interface: interface)).object, on: c)
+                                    return
+                                }
+                                guard let port = message["port"] as? UInt16, let p = NWEndpoint.Port(rawValue: port),
+                                      case .hostPort(let host, _) = c.endpoint else { throw RequestError.invalid }
+                                let endpoint = NWEndpoint.hostPort(host: host, port: p)
+                                if purpose == .remoteDesktop || purpose == .remoteTrackpad {
+                                    guard let handler = self.remoteHandler,
+                                          let nonce = (message["session"] as? String).flatMap({ Data(base64Encoded: $0) }),
+                                          nonce.count == 16 else { throw RequestError.invalid }
+                                    let mode: RemoteAccess.Mode = purpose == .remoteTrackpad ? .trackpad : .desktop
+                                    let onControl = message["wifiStreamOnControlV1"] as? Bool == true
+                                    let streamEndpoint = RemoteAccess.localStreamEndpoint(
+                                        peer: endpoint, session: nonce, advertised: !onControl && message["bonjourStream"] as? Bool == true,
+                                        interfaceName: host.interface?.name ?? c.currentPath?.availableInterfaces.first?.name)
+                                    if case .service = streamEndpoint {
+                                        Log.info("paired Wi-Fi stream: resolving the phone's peer-to-peer Bonjour service")
+                                    }
+                                    let reply = handler(peer, .init(desktop: (nonce, streamEndpoint), mode: mode, streamOnControl: onControl))
+                                    try await Self.send(reply.object, on: c)
+                                    if onControl, reply.error == nil, let attach = reply.attachWiFiStream {
+                                        transferred = true
+                                        attach(c)
+                                    }
+                                    return
+                                }
+                                guard let receiverID = message["receiver"] as? String, !receiverID.isEmpty else { throw RequestError.invalid }
+                                let error = self.availability() ?? self.handler?(peer, receiverID, endpoint) ?? (self.handler == nil ? "Mac is unavailable." : nil)
+                                Log.info("trusted request: verified peer; accepted=\(error == nil), retryable=\(error.map(self.retryableRejection) ?? false)")
+                                try await Self.send(["accepted": error == nil, "message": error ?? "Starting the display…",
+                                                     "retryable": error.map(self.retryableRejection) ?? false], on: c)
+                            } catch { /* Authentication or framing failure: close without starting capture. */ }
+                        }
+                    case .failed, .cancelled:
+                        c.stateUpdateHandler = nil
+                        expiry.cancel(); c.cancel()
+                        Task { @MainActor in self?.candidates.removeAll { $0.connection === c } }
+                    default: break
+                    }
+                }
+                c.start(queue: .main)
+            }
+        }
+        server.stateUpdateHandler = { [weak self, weak server] state in
+            Task { @MainActor in
+                guard let self, let server, self.isCurrent(server, for: peer) else { return }
+                switch state {
+                case .waiting(let error), .failed(let error):
+                    // Another socket holds the pair port: serve on any free port now
+                    // and move back once a probe finds the pair port free.
+                    if case .posix(.EADDRINUSE) = error, self.listeners[peer]?.onPairPort == true {
+                        self.pairPortBlocked.insert(peer); self.watchPairPorts()
+                        self.retire(peer); self.refreshServers(); return
+                    }
+                    self.serverStatus = DiscoveryGuidance.failure(error, on: .mac)
+                    self.scheduleServerRetry()
+                default: break
+                }
+            }
+        }
+        server.serviceRegistrationUpdateHandler = { [weak self, weak server] change in
+            Task { @MainActor in
+                guard let self, let server, self.isCurrent(server, for: peer) else { return }
+                switch change {
+                case .add:
+                    self.listeners[peer]?.registrationLost = false
+                    self.retry?.cancel(); self.retry = nil; self.retryCount = 0
+                    self.serverStatus = "Paired-Mac Bonjour service registered."
+                case .remove:
+                    self.listeners[peer]?.registrationLost = true
+                    self.serverStatus = "Paired-Mac Bonjour registration lost. Restoring discovery…"
+                    self.scheduleServerRetry()
+                @unknown default: break
+                }
+            }
+        }
+        listeners[peer] = PeerListener(listener: server, key: key, advertisement: advertisement, onPairPort: pairPort != nil)
+        server.start(queue: .main)
     }
 
     func clearFailure() { lastFailure = nil }
@@ -415,15 +588,16 @@ final class TrustedConnections: ObservableObject {
     func browse(receiver: StreamReceiver) {
         observe(receiver); watchLifecycle(); refreshRecords()
         guard browser == nil else { return }
-        let b = BonjourBrowser(type: Self.service)
+        let b = BonjourBrowser(type: Self.service, peerToPeer: true)
         browser = b
         if !connecting && awaitingPairedMac == nil && !receiver.connected { status = rememberedPeers.isEmpty
-            ? "No trusted Macs saved. Use First-time pairing below; Refresh Macs only searches already approved Macs."
+            ? "No trusted Macs saved. Open Nearby Macs or tap Scan pairing QR code on the SideExtend home screen."
             : DiscoveryGuidance.noTrustedMac }
         b.onResults = { [weak self, weak b] results in
             Task { @MainActor in
                 guard let self, let b, self.browser === b else { return }
                 self.macs = results.filter { self.fields($0)?.phone == self.ownID }
+                self.browserDiagnostic = "\(b.diagnostic), verified for this phone: \(self.macs.count)"
                 for result in self.macs {
                     if let peer = self.fields(result) {
                         TrustedPeerRegistry.rememberName(self.name(result), peer: peer.mac, defaults: self.preferences)
@@ -433,7 +607,7 @@ final class TrustedConnections: ObservableObject {
                 self.tryPairedConnection()
                 if !self.connecting && self.awaitingPairedMac == nil && !receiver.connected {
                     self.status = self.rememberedPeers.isEmpty
-                        ? "No trusted Macs saved. Use First-time pairing below; Refresh Macs only searches already approved Macs."
+                        ? "No trusted Macs saved. Open Nearby Macs or tap Scan pairing QR code on the SideExtend home screen."
                         : (self.macs.isEmpty ? DiscoveryGuidance.noTrustedMac : "Paired Mac found. Tap Connect; its permissions and availability will be checked securely.")
                 }
             }
@@ -441,7 +615,7 @@ final class TrustedConnections: ObservableObject {
         b.onState = { [weak self, weak b] state in
             Task { @MainActor in
                 guard let self, let b, self.browser === b else { return }
-                self.browserDiagnostic = b.diagnostic
+                self.browserDiagnostic = "\(b.diagnostic), verified for this phone: \(self.macs.count)"
                 switch state {
                 case .failed(let error), .waiting(let error):
                     let guidance = DiscoveryGuidance.failure(error, on: .phone)
@@ -472,6 +646,11 @@ final class TrustedConnections: ObservableObject {
         return HMAC<SHA256>.isValidAuthenticationCode(tag, authenticating: b.withUnsafeBytes { Data($0) }, using: b)
     }
     func result(for peer: String) -> NWBrowser.Result? { macs.first { fields($0)?.mac == peer } }
+
+    /// A place to check, before the Mac has proved it is ready.
+    func hasLocalEndpoint(for peer: String) -> Bool {
+        result(for: peer) != nil || !savedEndpoints(for: peer).isEmpty
+    }
     func availabilityLabel(for peer: String) -> String {
         guard let result = result(for: peer) else { return "Unavailable — the Mac may be asleep/offline, trusted connections disabled, or this pairing revoked. It must be awake, unlocked and running SideExtend on this network." }
         if case .bonjour(let txt) = result.metadata, let state = txt["state"] { return state == "ready" ? "Ready to connect" : state }
@@ -489,96 +668,229 @@ final class TrustedConnections: ObservableObject {
     /// Extend connection intent. Old Macs omit the capability and return nil.
     func requestRemoteControl(from peer: String, desktop: (nonce: Data, port: NWEndpoint.Port)? = nil,
                               endpoint: NWEndpoint? = nil, wifiOnly: Bool = false,
+                              peerToPeerStreamAdvertised: Bool = false,
+                              streamOnControl: Bool = false,
                               mode: RemoteAccess.Mode = .desktop) async -> RemoteReply? {
         guard let destination = endpoint ?? result(for: peer)?.endpoint,
-              let key = try? lookup(peer), !Task.isCancelled else { return nil }
-        let parameters = PairedTransport.parameters(key: key, identity: Self.identity(ownID, peer))
-        #if os(iOS)
-        if wifiOnly { parameters.requiredInterfaceType = .wifi }
-        #endif
-        let connection = NWConnection(to: destination, using: parameters)
-        let deadline = Task {
-            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
-            connection.cancel()
+              !Task.isCancelled else { return nil }
+        return await withPairedControlConnection(to: destination, peer: peer, wifiOnly: wifiOnly,
+                                                 retainConnectionIf: { (reply: RemoteReply) in reply.controlStream != nil }) { connection, challenge, key in
+            let purpose: PairingChallenge.Purpose = desktop == nil ? .remoteStatus :
+                mode == .trackpad ? .remoteTrackpad : .remoteDesktop
+            guard challenge["remoteControlV1"] as? Bool == true,
+                  let nonce = (challenge["nonce"] as? String).flatMap({ Data(base64Encoded: $0) }),
+                  let proof = PairingChallenge.proof(key: key, nonce: nonce, purpose: purpose, macID: peer, phoneID: self.ownID) else { return nil }
+            if mode == .trackpad && challenge["trackpadOnlyV1"] as? Bool != true {
+                return .init(error: "Update SideExtend on this Mac to use standalone Trackpad.", relay: nil)
+            }
+            if streamOnControl && challenge["wifiStreamOnControlV1"] as? Bool != true { return nil }
+            var message: [String: Any] = ["purpose": purpose.rawValue, "proof": proof.base64EncodedString()]
+            if let desktop {
+                message["session"] = desktop.nonce.base64EncodedString()
+                message["port"] = Int(desktop.port.rawValue)
+                if peerToPeerStreamAdvertised { message["bonjourStream"] = true }
+                if streamOnControl { message["wifiStreamOnControlV1"] = true }
+            }
+            let sent = ProcessInfo.processInfo.systemUptime
+            try await Self.send(message, on: connection)
+            let response = try await Self.read(connection)
+            guard var reply = RemoteReply.parse(response, latencyMs: (ProcessInfo.processInfo.systemUptime - sent) * 1000) else { return nil }
+            if streamOnControl && reply.error == nil {
+                guard response["wifiStreamOnControlV1"] as? Bool == true else { return nil }
+                reply.controlStream = connection
+            }
+            return reply
         }
-        defer { deadline.cancel(); connection.cancel() }
-        return await withTaskCancellationHandler(operation: {
-            guard await Self.ready(connection), !Task.isCancelled else { return nil }
-            do {
-                let challenge = try await Self.read(connection)
-                let purpose: PairingChallenge.Purpose = desktop == nil ? .remoteStatus :
-                    mode == .trackpad ? .remoteTrackpad : .remoteDesktop
-                guard challenge["remoteControlV1"] as? Bool == true, challenge["mac"] as? String == peer,
-                      let nonce = (challenge["nonce"] as? String).flatMap({ Data(base64Encoded: $0) }),
-                      let proof = PairingChallenge.proof(key: key, nonce: nonce, purpose: purpose, macID: peer, phoneID: ownID),
-                      let current = try lookup(peer), Self.sameKey(current, key) else { return nil }
-                if mode == .trackpad && challenge["trackpadOnlyV1"] as? Bool != true {
-                    return .init(error: "Update SideExtend on this Mac to use standalone Trackpad.", relay: nil)
+    }
+
+    /// Check each address without starting a stream. An authenticated refusal
+    /// is a result in its own right, so it stops the search.
+    func localControlStatus(for peer: String) async -> RemoteReply? {
+        await firstProbeReply(from: wifiControlEndpoints(for: peer)) { endpoint in
+            await self.requestRemoteControl(from: peer, endpoint: endpoint, wifiOnly: true)
+        }
+    }
+
+    func wifiControlEndpoints(for peer: String) -> [NWEndpoint] {
+        let services = macs.lazy.filter { self.fields($0)?.mac == peer }.map(\.endpoint).prefix(4)
+        var seen = Set<NWEndpoint>()
+        return (Array(services) + savedEndpoints(for: peer)).filter { seen.insert($0).inserted }
+    }
+
+    /// Only read-only probes may race. A healthy first address normally finishes
+    /// before another socket opens; an unresponsive one needn't exhaust its
+    /// entire timeout before a second interface gets a chance.
+    private func firstProbeReply<T: Sendable>(from endpoints: [NWEndpoint],
+                                               probe: @escaping @MainActor (NWEndpoint) async -> T?) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            for (index, endpoint) in endpoints.enumerated() {
+                group.addTask { @MainActor in
+                    if index > 0 {
+                        do { try await Task.sleep(nanoseconds: UInt64(index) * 250_000_000) } catch { return nil }
+                    }
+                    guard !Task.isCancelled else { return nil }
+                    return await probe(endpoint)
                 }
-                var message: [String: Any] = ["purpose": purpose.rawValue, "proof": proof.base64EncodedString()]
-                if let desktop { message["session"] = desktop.nonce.base64EncodedString(); message["port"] = Int(desktop.port.rawValue) }
-                let sent = ProcessInfo.processInfo.systemUptime
-                try await Self.send(message, on: connection)
-                let response = try await Self.read(connection)
-                let latencyMs = (ProcessInfo.processInfo.systemUptime - sent) * 1000
-                guard !Task.isCancelled, let reply = RemoteReply.parse(response, latencyMs: latencyMs),
-                      let trusted = try lookup(peer), Self.sameKey(trusted, key) else { return nil }
-                return reply
-            } catch { return nil }
-        }, onCancel: { connection.cancel() })
+            }
+            for await reply in group {
+                if let reply { group.cancelAll(); return reply }
+            }
+            return nil
+        }
+    }
+
+    private func controlParameters(for endpoint: NWEndpoint, peer: String, key: SymmetricKey, wifiOnly: Bool) -> NWParameters {
+        let parameters = PairedTransport.parameters(key: key, identity: Self.identity(ownID, peer))
+        if wifiOnly {
+            #if os(iOS)
+            parameters.requiredInterfaceType = .wifi
+            #endif
+            // An address from an old QR code could still be publicly routable
+            // after a network change. Only try that numeric address on-link.
+            if case .hostPort = endpoint, let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+                ip.hopLimit = 1
+            }
+        }
+        return parameters
+    }
+
+    private func withPairedControlConnection<T>(to endpoint: NWEndpoint, peer: String, wifiOnly: Bool,
+        timeout: TimeInterval = 3,
+        retainConnectionIf: (T) -> Bool = { _ in false },
+        exchange: (NWConnection, [String: Any], SymmetricKey) async throws -> T?) async -> T? {
+        guard let key = try? lookup(peer), !Task.isCancelled else { return nil }
+        let c = NWConnection(to: endpoint, using: controlParameters(for: endpoint, peer: peer, key: key, wifiOnly: wifiOnly))
+        let deadline = Task {
+            do { try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) } catch { return }
+            c.cancel()
+        }
+        var transferred = false
+        defer {
+            deadline.cancel()
+            if !transferred { c.cancel() }
+        }
+        return await withTaskCancellationHandler(operation: {
+            guard !Task.isCancelled, await Self.ready(c), !Task.isCancelled, let challenge = try? await Self.read(c),
+                  challenge["mac"] as? String == peer,
+                  let current = try? lookup(peer), Self.sameKey(current, key), !Task.isCancelled else { return nil }
+            guard let reply = try? await exchange(c, challenge, key), !Task.isCancelled,
+                  let trusted = try? lookup(peer), Self.sameKey(trusted, key) else { return nil }
+            transferred = retainConnectionIf(reply)
+            return reply
+        }, onCancel: { c.cancel() })
     }
 
     /// A single read-only snapshot over the authenticated LAN connection.
     /// The image has a separate bound from the small JSON control messages.
     func requestWidgetSnapshot(from peer: String, endpoint: NWEndpoint? = nil) async throws -> MacWidgetSnapshot {
-        let unreachable = MacWidgetSnapshot.Failure("Keep SideExtend open on your Mac and connect both devices to the same local network.")
-        guard let destination = endpoint ?? result(for: peer)?.endpoint, let key = try? lookup(peer) else { throw unreachable }
+        let unreachable = MacWidgetSnapshot.Failure("Keep SideExtend open on your Mac and connect both devices to the same local network.",
+                                                    kind: .unreachable)
+        let destination: NWEndpoint
+        let wifiOnly: Bool
+        if let endpoint {
+            destination = endpoint
+            wifiOnly = false
+        } else {
+            let deadline = ProcessInfo.processInfo.systemUptime + 4
+            let verified: (NWEndpoint, Bool)? = await firstProbeReply(from: wifiControlEndpoints(for: peer)) { candidate in
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { return nil }
+                let onLinkOnly: Bool
+                if case .service = candidate { onLinkOnly = false } else { onLinkOnly = true }
+                return await self.withPairedControlConnection(to: candidate, peer: peer, wifiOnly: onLinkOnly,
+                                                              timeout: min(3, remaining)) { _, _, _ in
+                    (candidate, onLinkOnly)
+                }
+            }
+            try Task.checkCancellation()
+            guard let verified else { throw unreachable }
+            (destination, wifiOnly) = verified
+        }
+        guard let key = try? lookup(peer) else { throw unreachable }
         try Task.checkCancellation()
-        let connection = NWConnection(to: destination, using: PairedTransport.parameters(key: key, identity: Self.identity(ownID, peer)))
+        let parameters = controlParameters(for: destination, peer: peer, key: key, wifiOnly: wifiOnly)
+        let connection = NWConnection(to: destination, using: parameters)
+        let started = ProcessInfo.processInfo.systemUptime
         let deadline = Task {
             do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
             connection.cancel()
         }
         defer { deadline.cancel(); connection.cancel() }
-        return try await withTaskCancellationHandler(operation: {
-            guard await Self.ready(connection) else { throw unreachable }
-            let challenge = try await Self.read(connection)
-            guard challenge["mac"] as? String == peer else { throw RequestError.invalid }
-            guard challenge["widgetSnapshotV1"] as? Bool == true else {
-                throw MacWidgetSnapshot.Failure("Update SideExtend on your Mac to refresh the widget preview.")
-            }
-            let purpose = PairingChallenge.Purpose.widgetSnapshotV1
-            guard let nonce = (challenge["nonce"] as? String).flatMap({ Data(base64Encoded: $0) }),
-                  let proof = PairingChallenge.proof(key: key, nonce: nonce, purpose: purpose, macID: peer, phoneID: ownID),
-                  let current = try lookup(peer), Self.sameKey(current, key) else { throw RequestError.invalid }
+        func timedOut() -> Bool { !Task.isCancelled && ProcessInfo.processInfo.systemUptime - started >= 8 }
+        do {
+            return try await withTaskCancellationHandler(operation: {
+                guard await Self.ready(connection) else { throw unreachable }
+                let challenge = try await Self.read(connection)
+                guard challenge["mac"] as? String == peer else { throw RequestError.invalid }
+                guard challenge["widgetSnapshotV1"] as? Bool == true else {
+                    throw MacWidgetSnapshot.Failure("Update SideExtend on your Mac to refresh the screen preview.", kind: .unsupported)
+                }
+                let purpose = PairingChallenge.Purpose.widgetSnapshotV1
+                guard let nonce = (challenge["nonce"] as? String).flatMap({ Data(base64Encoded: $0) }),
+                      let proof = PairingChallenge.proof(key: key, nonce: nonce, purpose: purpose, macID: peer, phoneID: ownID),
+                      let current = try lookup(peer), Self.sameKey(current, key) else { throw RequestError.invalid }
+                try Task.checkCancellation()
+                try await Self.send(["purpose": purpose.rawValue, "proof": proof.base64EncodedString()], on: connection)
+                let header = try await Self.read(connection)
+                if let message = header["message"] as? String, !message.isEmpty, message.utf8.count <= 800 {
+                    throw MacWidgetSnapshot.Failure(message)
+                }
+                guard let count = header["bytes"] as? Int, (1...MacWidgetSnapshot.maxBytes).contains(count),
+                      let timestamp = header["capturedAt"] as? Double, timestamp.isFinite,
+                      abs(timestamp - Date().timeIntervalSince1970) <= 60 else { throw RequestError.invalid }
+                let jpeg = try await Self.exact(connection, count: count)
+                try Task.checkCancellation()
+                guard let current = try lookup(peer), Self.sameKey(current, key),
+                      let snapshot = MacWidgetSnapshot(jpeg: jpeg, capturedAt: Date(timeIntervalSince1970: timestamp))
+                else { throw RequestError.invalid }
+                return snapshot
+            }, onCancel: { connection.cancel() })
+        } catch {
             try Task.checkCancellation()
-            try await Self.send(["purpose": purpose.rawValue, "proof": proof.base64EncodedString()], on: connection)
-            let header = try await Self.read(connection)
-            if let message = header["message"] as? String, !message.isEmpty, message.utf8.count <= 800 {
-                throw MacWidgetSnapshot.Failure(message)
+            if timedOut(), (error as? MacWidgetSnapshot.Failure)?.kind != .declined {
+                throw MacWidgetSnapshot.Failure("Your Mac didn’t answer in time. Keep SideExtend open on your Mac and try again.",
+                                                kind: .timedOut)
             }
-            guard let count = header["bytes"] as? Int, (1...MacWidgetSnapshot.maxBytes).contains(count),
-                  let timestamp = header["capturedAt"] as? Double, timestamp.isFinite,
-                  abs(timestamp - Date().timeIntervalSince1970) <= 60 else { throw RequestError.invalid }
-            let jpeg = try await Self.exact(connection, count: count)
-            try Task.checkCancellation()
-            guard let current = try lookup(peer), Self.sameKey(current, key),
-                  let snapshot = MacWidgetSnapshot(jpeg: jpeg, capturedAt: Date(timeIntervalSince1970: timestamp))
-            else { throw RequestError.invalid }
-            return snapshot
-        }, onCancel: { connection.cancel() })
+            if Self.transient(error) { throw unreachable }
+            throw error
+        }
     }
 
     static func ready(_ connection: NWConnection) async -> Bool {
+        let connected = await ready { report in
+            connection.stateUpdateHandler = report
+            connection.start(queue: .main)
+        }
+        connection.stateUpdateHandler = nil
+        return connected
+    }
+
+    static func ready(start: (@escaping @Sendable (NWConnection.State) -> Void) -> Void) async -> Bool {
         await withCheckedContinuation { continuation in
-            connection.stateUpdateHandler = { state in
+            let pending = ConnectionReadiness(continuation)
+            start { state in
                 switch state {
-                case .ready: connection.stateUpdateHandler = nil; continuation.resume(returning: true)
-                case .waiting, .failed, .cancelled: connection.stateUpdateHandler = nil; continuation.resume(returning: false)
+                case .ready: pending.resolve(true)
+                case .waiting, .failed, .cancelled: pending.resolve(false)
                 default: break
                 }
             }
-            connection.start(queue: .main)
+        }
+    }
+
+    /// Network can deliver state callbacks already queued before the handler is cleared.
+    private final class ConnectionReadiness: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending: CheckedContinuation<Bool, Never>?
+
+        init(_ continuation: CheckedContinuation<Bool, Never>) { pending = continuation }
+
+        func resolve(_ connected: Bool) {
+            lock.lock()
+            let waiter = pending
+            pending = nil
+            lock.unlock()
+            waiter?.resume(returning: connected)
         }
     }
     /// Called only for the phone's explicit Connect intent after both code approvals.
@@ -589,8 +901,8 @@ final class TrustedConnections: ObservableObject {
         beginConnectIntent(peer, receiver: receiver)
     }
     /// One explicit intent owns discovery, transport retries and video wait.
-    /// Each round discards cached Bonjour endpoints and still requires the
-    /// stored-key signed result plus a fresh TLS/challenge exchange.
+    /// Each round checks signed Bonjour records and any addresses saved at
+    /// pairing. The selected Mac must complete the fresh TLS/challenge exchange.
     @discardableResult
     private func beginConnectIntent(_ peer: String, receiver: StreamReceiver, onNearbyUnavailable: (() -> Void)? = nil) -> Bool {
         if remoteOwnsListener() { onLocalTakeover() }   // explicit local choice wins
@@ -626,10 +938,17 @@ final class TrustedConnections: ObservableObject {
         status = intentRound == 1 ? "Finding your Mac…" : "Refreshing connection…"
         pairedWait?.cancel()
         let discoveryTimeout = max(0.001,min(5,requestTimeout,intentDeadline-ProcessInfo.processInfo.systemUptime))
+        let browseDeadline = ProcessInfo.processInfo.systemUptime + discoveryTimeout
         pairedWait = Task { [weak self] in
-            try? await Task.sleep(nanoseconds:UInt64(discoveryTimeout*1_000_000_000))
-            guard !Task.isCancelled,let self,self.connectIntent == intent,!self.connecting else { return }
-            if self.tryDirectConnection() { return }
+            guard let self, let peer = self.awaitingPairedMac else { return }
+            if let endpoint = await self.verifiedSavedEndpoint(for: peer, before: self.intentDeadline) {
+                guard !Task.isCancelled, self.connectIntent == intent, !self.connecting else { return }
+                self.connectTrusted(endpoint: endpoint, macID: peer, receiver: receiver, wifiOnly: true)
+                return
+            }
+            let remaining = max(0, browseDeadline - ProcessInfo.processInfo.systemUptime)
+            do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) } catch { return }
+            guard !Task.isCancelled, self.connectIntent == intent, !self.connecting else { return }
             self.fail(self.generation,message:"Mac not reachable. Keep both apps open on the same Wi-Fi, then tap Try again. If pairing was removed on the Mac, use Forget in Settings, then pair again.",retryable:true)
         }
     }
@@ -640,19 +959,29 @@ final class TrustedConnections: ObservableObject {
     }
     static func directHostsKey(_ peer: String) -> String { "duo.directHosts." + peer }
 
-    /// Dials the address from the pairing QR code on the pair-derived port when
-    /// Bonjour found nothing. The same TLS key and challenge still authenticate it.
-    private func tryDirectConnection() -> Bool {
-        guard let peer = awaitingPairedMac, let receiver, !connecting,
-              let hosts = preferences.stringArray(forKey: Self.directHostsKey(peer)),
+    private func savedEndpoints(for peer: String) -> [NWEndpoint] {
+        guard let hosts = preferences.stringArray(forKey: Self.directHostsKey(peer)),
               let invite = LocalPairingInvite(name: "", port: 1, hosts: hosts),
-              let port = NWEndpoint.Port(rawValue: PairedTransport.directPort(ownID, peer)) else { return false }
-        let local = LocalPairingInvite.hosts(fromCandidates: RemoteAccessClient.localCandidates(port: 0))
-        pairedWait?.cancel(); pairedWait = nil
-        Log.info("trusted connect: no Bonjour result; dialing the address saved from the pairing QR code")
-        connectTrusted(endpoint: .hostPort(host: .init(invite.preferredHost(localAddresses: local)), port: port),
-                       macID: peer, receiver: receiver)
-        return true
+              let port = NWEndpoint.Port(rawValue: PairedTransport.directPort(ownID, peer)) else { return [] }
+        return invite.hosts.map { .hostPort(host: .init($0), port: port) }
+    }
+
+    /// Find this pair's TLS listener before sending a single desktop or display
+    /// request. The working address from pairing comes first.
+    func verifiedSavedEndpoint(for peer: String, before deadline: TimeInterval) async -> NWEndpoint? {
+        await verifiedWiFiEndpoint(for: peer, candidates: savedEndpoints(for: peer), before: deadline)?.candidate
+    }
+
+    func verifiedWiFiEndpoint(for peer: String, candidates: [NWEndpoint], before deadline: TimeInterval)
+        async -> (candidate: NWEndpoint, resolved: NWEndpoint, streamOnControl: Bool)? {
+        await firstProbeReply(from: candidates) { endpoint in
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return nil }
+            return await self.withPairedControlConnection(to: endpoint, peer: peer, wifiOnly: true,
+                                                         timeout: min(3, remaining)) { connection, challenge, _ in
+                (endpoint, connection.currentPath?.remoteEndpoint ?? endpoint, challenge["wifiStreamOnControlV1"] as? Bool == true)
+            }
+        }
     }
     private func tryPairedConnection() {
         guard connectIntent != nil, intentRetry == nil, let peer = awaitingPairedMac,
@@ -682,7 +1011,7 @@ final class TrustedConnections: ObservableObject {
         return connectPeer(peer.mac)
     }
 
-    func connectTrusted(endpoint: NWEndpoint, macID: String, receiver: StreamReceiver) {
+    func connectTrusted(endpoint: NWEndpoint, macID: String, receiver: StreamReceiver, wifiOnly: Bool = false) {
         guard !connecting else { return }
         observe(receiver)
         lastFailure = nil
@@ -692,7 +1021,7 @@ final class TrustedConnections: ObservableObject {
             selectedMac = macID
             connecting = true; requestAccepted = false; status = "Connecting securely…"
             let token = UUID(); generation = token
-            let c = NWConnection(to: endpoint, using: PairedTransport.parameters(key: key, identity: Self.identity(ownID, macID)))
+            let c = NWConnection(to: endpoint, using: controlParameters(for: endpoint, peer: macID, key: key, wifiOnly: wifiOnly))
             request = c
             let keyLookup = lookup
             try receiver.startPairedStream(key: key, identity: Self.identity(ownID, macID), onReady: { [weak self] port in

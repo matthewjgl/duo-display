@@ -19,7 +19,8 @@ final class RemoteCoordinatorTests: XCTestCase {
     }
 
     private let pairKey = SymmetricKey(data: Data(repeating: 21, count: 32))
-    private let macID = UUID().uuidString, phoneID = UUID().uuidString
+    private var macID = UUID().uuidString
+    private let phoneID = UUID().uuidString
     private var relay: RemoteRelayServer?
     private var rustProcess: Process?
     private func stopRelay() { relay?.stop(); relay = nil; rustProcess?.terminate(); rustProcess?.waitUntilExit(); rustProcess = nil }
@@ -77,8 +78,12 @@ final class RemoteCoordinatorTests: XCTestCase {
     final class FakeStream {
         var connection: NWConnection?
         var stopped = false, hellos = 0, trackpadDX = 0.0, stops = 0
+        var phoneDesktop: Bool?
+        var matchesDisplay: Bool?
         var trackpadActions: [String] = []
         var acceptsPress = true
+        var sendsVideo = true
+        var sendsWelcome = true
         let request: RemoteHostCoordinator.StreamRequest
         let events: RemoteHostCoordinator.StreamEvents
         let params: NWParameters
@@ -104,9 +109,12 @@ final class RemoteCoordinatorTests: XCTestCase {
                             guard let o = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { continue }
                             if o["type"] as? String == "hello", o["session"] as? String == self.request.mode.rawValue {
                                 self.hellos += 1
+                                self.phoneDesktop = o["phoneDesktop"] as? Bool
+                                self.matchesDisplay = o["remoteMatchesDisplay"] as? Bool
+                                guard self.sendsWelcome else { continue }
                                 send(["type": WireMessage.welcome, "pv": WireProtocol.version, "trackpad": true,
                                       "session": self.request.mode.rawValue, "privacyScreen": self.request.mode == .desktop])
-                                if self.request.mode != .trackpad {
+                                if self.request.mode != .trackpad && self.sendsVideo {
                                     var n = UInt32(self.frame.count).bigEndian; var p = Data(bytes: &n, count: 4); p.append(self.frame)
                                     c.send(content: p, completion: .contentProcessed { _ in })
                                 }
@@ -146,6 +154,13 @@ final class RemoteCoordinatorTests: XCTestCase {
             Task { @MainActor in try? await Task.sleep(nanoseconds: 300_000_000); self.dial() }
         }
         func drop() { connection?.cancel(); redial() }
+        func announceHostSleep() {
+            let body = Data("{\"type\":\"\(WireMessage.hostWillSleep)\"}".utf8)
+            var size = UInt32(body.count).bigEndian
+            var packet = Data(bytes: &size, count: 4)
+            packet.append(body)
+            connection?.send(content: packet, completion: .contentProcessed { _ in })
+        }
         func stop() { stops += 1; stopped = true; connection?.cancel(); connection = nil }
     }
 
@@ -161,7 +176,10 @@ final class RemoteCoordinatorTests: XCTestCase {
     private func makeHost(peers: [(String, SymmetricKey)]? = nil, retry: TimeInterval = 0.4,
                           hasRelay: Bool = true, registrationTimeout: TimeInterval = 8,
                           heartbeatInterval: TimeInterval = 20, heartbeatTimeout: TimeInterval = 8,
-                          trackpadAvailability: (() -> String?)? = nil) -> RemoteHostCoordinator {
+                          trackpadAvailability: (() -> String?)? = nil,
+                          previewPort: @escaping (String) -> NWEndpoint.Port? = { _ in nil },
+                          sendsWelcome: @escaping (Int) -> Bool = { _ in true },
+                          sendsVideo: @escaping (Int) -> Bool = { _ in true }) -> RemoteHostCoordinator {
         let list = peers ?? [(phoneID, pairKey)]
         let coordinator = RemoteHostCoordinator(.init(
             ownID: macID,
@@ -178,12 +196,15 @@ final class RemoteCoordinatorTests: XCTestCase {
                 let key = list.first { $0.0 == request.peer.id }!.1
                 let stream = FakeStream(request, events, params: RemoteAccess.transportParameters(
                     pairingKey: key, identity: TrustedConnections.identity(self.macID, request.peer.id), session: request.nonce, mode: request.mode), frame: self.frame)
+                stream.sendsVideo = sendsVideo(self.streams.count)
+                stream.sendsWelcome = sendsWelcome(self.streams.count)
                 self.streams.append(stream); stream.dial()
                 return .init(stop: { stream.stop() })
             },
             directWindow: 0.4, establishTimeout: 15, mailboxRetry: retry,
             mailboxRegistrationTimeout: registrationTimeout, mailboxHeartbeatInterval: heartbeatInterval,
-            mailboxHeartbeatTimeout: heartbeatTimeout, trackpadAvailability: trackpadAvailability))
+            mailboxHeartbeatTimeout: heartbeatTimeout, trackpadAvailability: trackpadAvailability,
+            previewPort: previewPort))
         cleanups.append { coordinator.shutdown(reason: "test end") }
         return coordinator
     }
@@ -193,8 +214,10 @@ final class RemoteCoordinatorTests: XCTestCase {
     private var noDirect = false
     /// Phone side with the REAL LAN coordinator (TrustedConnections) sharing the receiver.
     private func makePhone(id: String? = nil, key: SymmetricKey? = nil, relay: Bool = true, macs: [String: SymmetricKey]? = nil,
-                           candidates: ((UInt16) -> [String])? = nil, relayLegTimeout: TimeInterval = 30,
-                           preferences: UserDefaults? = nil, wifiDiscoveryTimeout: TimeInterval = 5,
+                           candidates: ((UInt16) -> [String])? = nil, tailscaleCandidates: ((UInt16) -> [String])? = nil,
+                           relayLegTimeout: TimeInterval = 30,
+                           preferences: UserDefaults? = nil, wifiDiscoveryTimeout: TimeInterval = 5, connectTimeout: TimeInterval = 12,
+                           browse: Bool = true,
                            restored: @escaping () -> Void = {}) throws -> (RemoteAccessClient, StreamReceiver, UserDefaults) {
         let defaults = try XCTUnwrap(preferences ?? UserDefaults(suiteName: "RemoteCoord-\(UUID().uuidString)"))
         let keys = macs ?? [macID: key ?? pairKey]
@@ -205,13 +228,14 @@ final class RemoteCoordinatorTests: XCTestCase {
         let receiver = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(), deviceKind: "iPhone", fallbackServiceName: "Coord QA")
         receiver.trackpadSpeedLevel = { 4 }
         let trusted = TrustedConnections(ownID: phone, lookup: { keys[$0] }, peers: { Array(keys.keys) }, preferences: defaults)
-        trusted.browse(receiver: receiver)
+        if browse { trusted.browse(receiver: receiver) }
         lastTrusted = trusted
         let client = RemoteAccessClient(.init(ownID: { phone }, key: { keys[$0] }, trusted: { trusted },
                                               restoreLocal: { r, t in restored(); r?.disconnectForUser(); t.recoverAfterEnvironmentChange() },
-                                              connectTimeout: 12, reconnectTimeout: 2, wifiDiscoveryTimeout: wifiDiscoveryTimeout,
+                                              connectTimeout: connectTimeout, reconnectTimeout: 2, wifiDiscoveryTimeout: wifiDiscoveryTimeout,
                                               noRouteRetries: 8, noRouteDelay: 0.4,
                                               candidates: candidates ?? { [noDirect] port in noDirect ? [] : RemoteAccessClient.localCandidates(port: port) },
+                                              tailscaleCandidates: tailscaleCandidates ?? { RemoteAccessClient.localCandidates(port: $0, scope: .tailscale) },
                                               relayLegTimeout: relayLegTimeout, busyGrace: 3, defaults: defaults,
                                               cableControlPort: .any))
         cleanups.append { client.cancel(); client.stopCableAvailability(); trusted.shutdown(); receiver.stop() }
@@ -219,14 +243,22 @@ final class RemoteCoordinatorTests: XCTestCase {
     }
 
     private func connected(_ c: RemoteAccessClient) -> Bool { if case .connected = c.phase { return true }; return false }
-    private func failure(_ c: RemoteAccessClient) -> String? { if case .failed(let m) = c.phase { return m }; return nil }
+    private func failure(_ c: RemoteAccessClient) -> String? { if case .failed(let m, _) = c.phase { return m }; return nil }
+    private func wifiSupportCode(_ client: RemoteAccessClient) -> String? {
+        if case .failed(_, let code) = client.phase { return code?.rawValue }
+        return nil
+    }
 
     private func makeTrustedLANHost(_ remote: RemoteHostCoordinator, staleStatusRelay: RemoteAccess.Server? = nil,
-                                    status: ((NWInterface.InterfaceType?) -> MacStatusReport)? = nil) throws -> TrustedConnections {
+                                    status: ((NWInterface.InterfaceType?) -> MacStatusReport)? = nil,
+                                    callbackEndpoint: NWEndpoint? = nil,
+                                    publishService: @escaping (NWListener, NWListener.Service) -> Void = { $0.service = $1 }) throws -> TrustedConnections {
         let prefs = try XCTUnwrap(UserDefaults(suiteName: "RemoteLAN-\(UUID().uuidString)"))
         let host = TrustedConnections(ownID: macID, lookup: { [phoneID, pairKey] in $0 == phoneID ? pairKey : nil },
-                                      peers: { [phoneID] in [phoneID] }, preferences: prefs)
+                                      peers: { [phoneID] in [phoneID] }, preferences: prefs, publishService: publishService)
         host.remoteHandler = { peer, request in
+            var request = request
+            if let callbackEndpoint, let desktop = request.desktop { request.desktop = (desktop.nonce, callbackEndpoint) }
             var reply = remote.handleLocal(peer, request: request)
             if let staleStatusRelay, request.desktop == nil, reply.error == nil {
                 return .init(error: nil, relay: staleStatusRelay)
@@ -256,6 +288,7 @@ final class RemoteCoordinatorTests: XCTestCase {
         try await until { client.localAvailability[self.macID] == .local }
         XCTAssertEqual(client.localAvailability[macID], .local)
         XCTAssertTrue(streams.isEmpty, "checking availability never starts capture")
+        receiver.setRemoteDisplayMatching(true)
         client.connect(macID: macID, name: "Studio", receiver: receiver)
         try await until { self.connected(client) && receiver.videoSize == CGSize(width: 640, height: 360) }
         XCTAssertTrue(receiver.remoteSession)
@@ -265,6 +298,12 @@ final class RemoteCoordinatorTests: XCTestCase {
         try await until { (self.streams.last?.trackpadDX ?? 0) >= 2 }
         let stream = try XCTUnwrap(streams.last)
         XCTAssertGreaterThanOrEqual(stream.trackpadDX, 2)
+        XCTAssertEqual(stream.phoneDesktop, true)
+        XCTAssertEqual(stream.matchesDisplay, true)
+        receiver.setRemoteDisplayMatching(false)
+        try await until { stream.matchesDisplay == false }
+        XCTAssertNil(stream.phoneDesktop)
+        XCTAssertEqual(stream.matchesDisplay, false)
         let replay = TrustedConnections.RemoteRequest(desktop: (stream.request.nonce, stream.request.endpoint))
         XCTAssertNil(mac.handleLocal(phoneID, request: replay).error)
         XCTAssertEqual(streams.count, 1, "a repeated request cannot create another stream")
@@ -323,6 +362,117 @@ final class RemoteCoordinatorTests: XCTestCase {
         XCTAssertEqual(candidateRequests, 0)
     }
 
+    func testQuickConnectTriesAwayFromHomeAfterWiFiWelcomeWithoutVideo() async throws {
+        let mac = makeHost(sendsVideo: { $0 > 0 }); mac.setEnabled(true)
+        _ = try makeTrustedLANHost(mac)
+        let (client, receiver, _) = try makePhone(connectTimeout: 2)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+
+        client.connectQuickly(macID: macID, name: "Studio", receiver: receiver, startingWith: .wifi)
+        try await until { self.streams.first?.hellos == 1 && receiver.connected }
+        XCTAssertTrue(receiver.connected, "Wi-Fi finished the handshake but did not send a frame")
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertFalse(connected(client))
+
+        try await until { self.connected(client) && mac.active?.path == .relay && receiver.link.phase.isStreaming }
+        XCTAssertTrue(connected(client))
+        XCTAssertEqual(client.activeRoute, .awayFromHome)
+        XCTAssertEqual(mac.active?.path, .relay)
+        XCTAssertEqual(streams.count, 2)
+        XCTAssertTrue(receiver.link.phase.isStreaming)
+        XCTAssertEqual(streams.first?.request.localDesktop, true)
+        XCTAssertEqual(streams.last?.request.localDesktop, false)
+        XCTAssertNotEqual(streams.first?.request.nonce, streams.last?.request.nonce)
+        XCTAssertTrue(client.wifiDiagnostic.contains("Wi-Fi support code: WIFI-04"))
+    }
+
+    func testCancelQuickConnectDuringWiFiStartupPreventsRelayRetry() async throws {
+        let mac = makeHost(sendsVideo: { _ in false }); mac.setEnabled(true)
+        _ = try makeTrustedLANHost(mac)
+        let (client, receiver, _) = try makePhone(connectTimeout: 2)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+
+        client.connectQuickly(macID: macID, name: "Studio", receiver: receiver, startingWith: .wifi)
+        try await until { self.streams.first?.hellos == 1 && receiver.connected }
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertFalse(connected(client))
+        client.cancel()
+
+        try await Task.sleep(nanoseconds: 2_200_000_000)
+        XCTAssertEqual(client.phase, .idle)
+        XCTAssertFalse(receiver.connected)
+        XCTAssertEqual(streams.count, 1)
+    }
+
+    func testQuickConnectWiFiFallbackPreservesTheTailscaleRequirement() async throws {
+        let mac = makeHost(sendsVideo: { _ in false }); mac.setEnabled(true)
+        _ = try makeTrustedLANHost(mac)
+        let (client, receiver, defaults) = try makePhone(tailscaleCandidates: { _ in [] }, connectTimeout: 2)
+        defaults.set(true, forKey: RemoteAccess.requireTailscaleKey)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+
+        client.connectQuickly(macID: macID, name: "Studio", receiver: receiver, startingWith: .wifi)
+        try await until { self.failure(client) != nil && !receiver.connected }
+
+        XCTAssertTrue(try XCTUnwrap(failure(client)).contains("Turn on Tailscale"))
+        XCTAssertNil(wifiSupportCode(client))
+        XCTAssertTrue(client.wifiDiagnostic.contains("Wi-Fi support code: WIFI-04"))
+        XCTAssertEqual(streams.count, 1, "the configured relay did not carry the fallback stream")
+        XCTAssertFalse(receiver.connected)
+    }
+
+    func testTailscaleRequirementWithoutVPNKeepsExistingPairAndDoesNotStreamOverRelay() async throws {
+        let mac = makeHost(); mac.setEnabled(true)
+        let (client, receiver, defaults) = try makePhone(tailscaleCandidates: { _ in [] })
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        XCTAssertEqual(mac.mailboxStates[phoneID], "Reachable")
+        defaults.set(true, forKey: RemoteAccess.requireTailscaleKey)
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .awayFromHome)
+        XCTAssertTrue(failure(client)?.contains("Turn on Tailscale") == true)
+        client.connect(macID: macID, name: "Studio", receiver: receiver, mode: .secondDisplay)
+        XCTAssertTrue(failure(client)?.contains("Turn on Tailscale") == true)
+        XCTAssertTrue(streams.isEmpty)
+        XCTAssertFalse(receiver.connected)
+
+        defaults.set(false, forKey: RemoteAccess.requireTailscaleKey)
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .awayFromHome)
+        try await until { self.connected(client) && mac.active?.path == .relay }
+        XCTAssertTrue(connected(client))
+        XCTAssertEqual(mac.active?.path, .relay)
+    }
+
+    func testTailscaleHostRejectsLoopbackEvenWithAWorkingRelayAndAnOpenRelayLeg() async throws {
+        let mac = makeHost(); mac.setEnabled(true)
+        let keys = RemoteAccess.Keys(pairingKey: pairKey)
+        let phone = RemoteMailbox(server: address, route: keys.phoneRoute)
+        defer { phone.cancel() }
+        let request = RemoteSignal(kind: .connect, from: phoneID, to: macID, nonce: RemoteSignal.freshNonce(),
+                                   timestamp: Date().timeIntervalSince1970, candidates: ["127.0.0.1:9"], requiresTailscale: true)
+        let sealed = try request.seal(keys: keys, route: keys.macRoute)
+        var replies: [RemoteSignal] = []
+        var replay = RemoteReplayGuard()
+        phone.onMessage = { payload in
+            if let reply = try? RemoteSignal.open(payload, keys: keys, route: keys.phoneRoute,
+                                                  expectFrom: self.macID, expectTo: self.phoneID, replay: &replay) {
+                replies.append(reply)
+            }
+        }
+        let leg = RemoteSplice.relay(server: address, tag: keys.relayTag(nonce: request.nonce), role: .phone,
+                                     local: NWConnection(host: "127.0.0.1", port: 9, using: .tcp))
+        defer { leg.cancel() }
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        phone.onRegistered = { [weak phone] in phone?.send(to: keys.macRoute, sealed) }
+        phone.start()
+        try await until { replies.contains { $0.kind == .declined } }
+        XCTAssertEqual(replies.map(\.kind), [.accepted, .declined])
+        XCTAssertTrue(replies.first?.requiresTailscale == true)
+        XCTAssertTrue(replies.last?.reason?.contains("Tailscale") == true)
+        XCTAssertTrue(replies.allSatisfy { $0.replyTo == request.nonce })
+        XCTAssertNil(mac.active)
+        XCTAssertEqual(streams.first?.hellos, 0)
+    }
+
     func testWiFiTapFindsPairedMacThatAdvertisesAfterTheTap() async throws {
         let mac = makeHost(); mac.setEnabled(true)
         let (client, receiver, _) = try makePhone()
@@ -337,20 +487,320 @@ final class RemoteCoordinatorTests: XCTestCase {
         XCTAssertEqual(client.activeRoute, .wifi)
     }
 
-    func testStandaloneTrackpadUsesPairedWiFiWithoutVideoAndConfirmsPressFeedback() async throws {
-        availability = "Screen Recording is disabled"
-        let mac = makeHost(hasRelay: false, trackpadAvailability: { nil })
-        mac.setEnabled(true)
+    func testWiFiVideoAndInputUseThePhoneInitiatedConnectionWhenTheCallbackPortCannotAcceptTCP() async throws {
+        let mac = makeHost(hasRelay: false); mac.setEnabled(true)
+        // Port 0 cannot accept a TCP connection. Simulate the Mac's failed return dial while the phone can reach it.
+        _ = try makeTrustedLANHost(mac, callbackEndpoint: .hostPort(host: "127.0.0.1", port: .any))
+        let (client, receiver, _) = try makePhone(relay: false)
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+
+        try await until(5) { self.connected(client) && receiver.link.phase.isStreaming }
+        XCTAssertTrue(connected(client))
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertEqual(mac.active?.path, .direct)
+        XCTAssertEqual(receiver.videoSize, CGSize(width: 640, height: 360))
+        receiver.sendTrackpad(.move(4, 0))
+        try await until(2) { (self.streams.last?.trackpadDX ?? 0) >= 4 }
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(streams.last).trackpadDX, 4)
+    }
+
+    func testExplicitWiFiReportsMissingVideoAndNeverStartsARelayStream() async throws {
+        let mac = makeHost(sendsVideo: { _ in false }); mac.setEnabled(true)
+        _ = try makeTrustedLANHost(mac)
+        let (client, receiver, _) = try makePhone(connectTimeout: 2)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        XCTAssertEqual(mac.mailboxStates[phoneID], "Reachable")
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+
+        try await until { self.streams.first?.hellos == 1 && receiver.connected }
+        XCTAssertFalse(connected(client), "a control handshake alone does not start a desktop session")
+        try await until { self.failure(client) != nil && !receiver.connected }
+        XCTAssertTrue(try XCTUnwrap(failure(client)).contains("desktop stream didn’t start"))
+        XCTAssertEqual(wifiSupportCode(client), "WIFI-04")
+        XCTAssertTrue(client.wifiDiagnostic.contains("Wi-Fi support code: WIFI-04"))
+        XCTAssertEqual(client.failedWiFiMacID, macID)
+        XCTAssertEqual(streams.count, 1)
+        client.clearFailure()
+        XCTAssertEqual(client.phase, .idle)
+    }
+
+    func testWiFiReconnectRequestsNewStreamWhenMacLosesItsSession() async throws {
+        let mac = makeHost(hasRelay: false); mac.setEnabled(true)
         _ = try makeTrustedLANHost(mac)
         let (client, receiver, _) = try makePhone(relay: false)
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until { self.connected(client) && mac.active?.path == .direct }
+        let first = try XCTUnwrap(streams.first)
+        XCTAssertTrue(connected(client))
+
+        // A restarted or woken Mac can have its paired service back while the
+        // old stream is gone and has no sender to redial the phone.
+        mac.endSession("Mac restarted")
+        try await until(5) { self.streams.count >= 2 && self.connected(client) && mac.active?.path == .direct }
+        XCTAssertEqual(streams.count, 2)
+        XCTAssertTrue(connected(client))
+        XCTAssertTrue(receiver.connected)
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertNotEqual(streams.last?.request.nonce, first.request.nonce)
+    }
+
+    func testQuickConnectPrefersSavedWiFiAddressWhenListenerStartsLate() async throws {
+        for _ in 0..<20 {
+            let port = try XCTUnwrap(NWEndpoint.Port(rawValue: PairedTransport.directPort(macID, phoneID)))
+            if await TrustedConnections.portIsFree(port) { break }
+            macID = UUID().uuidString
+        }
+        let mac = makeHost(); mac.setEnabled(true)
+        let (client, receiver, _) = try makePhone(wifiDiscoveryTimeout: 5, browse: false)
+        let trusted = try XCTUnwrap(lastTrusted)
+        trusted.rememberDirectHosts(["127.0.0.1"], for: macID)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        XCTAssertNil(client.localAvailability[macID])
+        let decision = MacHomeWidgetState.connectBest(elapsed: 0, cableVerified: false, mayHaveCable: false,
+                                                      cellularOnly: false, relayConfigured: client.server(for: macID) != nil)
+        guard case .route(let route) = decision else { return XCTFail("Quick Connect did not start") }
+        client.connectQuickly(macID: macID, name: "Studio", receiver: receiver, startingWith: route)
+        try await until { client.wifiDiagnostic.contains("127.0.0.1") }
+        try await Task.sleep(for: .milliseconds(1_600))
+        XCTAssertTrue(streams.isEmpty)
+
+        let host = try makeTrustedLANHost(mac, publishService: { _, _ in })
+        try await until(5) { self.connected(client) && mac.active?.path == .direct }
+        XCTAssertEqual(host.listeningPort(for: phoneID)?.rawValue, PairedTransport.directPort(macID, phoneID))
+        XCTAssertNil(trusted.result(for: macID))
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertEqual(streams.count, 1)
+        XCTAssertTrue(connected(client))
+        XCTAssertTrue(receiver.connected)
+    }
+
+    func testAuthenticatedMacSleepWaitsForWiFiToReturn() async throws {
+        let mac = makeHost(hasRelay: false); mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac)
+        let (client, receiver, _) = try makePhone(relay: false)
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until { self.connected(client) && mac.active?.path == .direct }
+        let first = try XCTUnwrap(streams.first)
+        first.announceHostSleep()
+        try await Task.sleep(for: .milliseconds(250))
+        host.suspendForSleep()
+        mac.endSession("Mac sleeping")
+        try await until(2) { client.waitingForMacWake }
+        XCTAssertTrue(client.waitingForMacWake)
+        XCTAssertFalse(receiver.connected)
+        try await Task.sleep(for: .milliseconds(2400))
+        XCTAssertNil(failure(client), "known sleep outlasts the usual two-second fixture timeout")
+
+        host.resumeAfterWake()
+        try await until(7) { self.connected(client) && mac.active?.path == .direct }
+        XCTAssertTrue(connected(client))
+        XCTAssertFalse(client.waitingForMacWake)
+        XCTAssertEqual(client.activeRoute, .wifi)
+    }
+
+    func testAwayFromHomeReconnectRequestsNewStreamWhenMacLosesItsSession() async throws {
+        let mac = makeHost(); mac.setEnabled(true)
+        let (client, receiver, _) = try makePhone()
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .awayFromHome)
+        try await until { self.connected(client) && mac.active?.path == .relay }
+        let first = try XCTUnwrap(streams.first)
+        XCTAssertTrue(connected(client))
+        mac.endSession("Mac restarted")
+
+        try await until(5) { self.streams.count >= 2 && self.connected(client) && mac.active?.path == .relay }
+        XCTAssertEqual(streams.count, 2)
+        XCTAssertTrue(connected(client))
+        XCTAssertTrue(receiver.connected)
+        XCTAssertEqual(client.activeRoute, .awayFromHome)
+        XCTAssertNotEqual(streams.last?.request.nonce, first.request.nonce)
+    }
+
+    func testStaleSignedBonjourDoesNotMaskTheSavedWiFiEndpoint() async throws {
+        var freePort: NWEndpoint.Port?
+        for _ in 0..<20 {
+            let port = try XCTUnwrap(NWEndpoint.Port(rawValue: PairedTransport.directPort(macID, phoneID)))
+            if await TrustedConnections.portIsFree(port) { freePort = port; break }
+            macID = UUID().uuidString
+        }
+        let pairPort = try XCTUnwrap(freePort, "The isolated saved-address test needs a free pair port")
+        let mac = makeHost()
+        let host = try makeTrustedLANHost(mac, publishService: { _, _ in })
+        try await until { host.listeningPort(for: self.phoneID) == pairPort }
+        XCTAssertEqual(host.listeningPort(for: phoneID), pairPort)
+        mac.setEnabled(true)
+        let stale = try NWListener(using: .tcp)
+        defer { stale.cancel() }
+        var txt = NWTXTRecord()
+        txt["mac"] = macID; txt["phone"] = phoneID; txt["name"] = "Stale QA Mac"; txt["state"] = "ready"
+        let signed = try JSONEncoder().encode(["SideExtend discovery v2", macID, phoneID, "Stale QA Mac", "ready"])
+        txt["signature"] = Data(HMAC<SHA256>.authenticationCode(for: signed, using: pairKey)).base64EncodedString()
+        stale.service = .init(name: "Stale QA \(macID.prefix(8))", type: TrustedConnections.service,
+                              domain: PairingDiscovery.domain, txtRecord: txt)
+        stale.newConnectionHandler = { $0.cancel() }
+        stale.start(queue: .main)
+
+        let (client, receiver, _) = try makePhone()
+        let trusted = try XCTUnwrap(lastTrusted)
+        trusted.rememberDirectHosts(["127.0.0.1"], for: macID)
+        try await until {
+            trusted.result(for: self.macID) != nil && mac.mailboxStates[self.phoneID] == "Reachable"
+        }
+        XCTAssertEqual(trusted.result(for: macID).map { trusted.name($0) }, "Stale QA Mac")
+        XCTAssertEqual(mac.mailboxStates[phoneID], "Reachable")
+
+        let jpeg = try XCTUnwrap(MacScreenPreview.fixtureImage().flatMap(MacScreenPreview.jpeg))
+        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: jpeg, capturedAt: Date()))
+        host.widgetSnapshotHandler = { _ in .success(snapshot) }
+        let preview = try await trusted.requestWidgetSnapshot(from: macID)
+        XCTAssertEqual(preview.jpeg, jpeg)
+        XCTAssertTrue(streams.isEmpty)
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until { self.connected(client) || self.failure(client) != nil }
+        XCTAssertTrue(connected(client), failure(client) ?? "Wi-Fi did not connect")
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertEqual(mac.active?.path, .direct)
+        XCTAssertEqual(streams.count, 1)
+    }
+
+    func testNearbyQRAddressSupportsDesktopAndTrackpadOnWiFiWithoutBonjour() async throws {
+        let mac = makeHost(hasRelay: false)
+        mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac)
+        try await until { host.listeningPort(for: self.phoneID) != nil }
+        let (client, receiver, _) = try makePhone(relay: false, browse: false)
+        let trusted = try XCTUnwrap(lastTrusted)
+        trusted.rememberDirectHosts(["192.0.2.171", "127.0.0.1"], for: macID)
+        XCTAssertNil(client.localAvailability[macID], "A saved address has not proved the Mac is ready")
+        client.refreshAvailability()
+        try await until { client.localAvailability[self.macID] == .local }
+        XCTAssertEqual(client.localAvailability[macID], .local)
+        XCTAssertNil(trusted.result(for: macID))
+        XCTAssertTrue(streams.isEmpty)
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until { self.connected(client) && receiver.videoSize == CGSize(width: 640, height: 360) }
+        XCTAssertTrue(connected(client))
+        XCTAssertEqual(mac.active?.path, .direct)
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertNil(trusted.result(for: macID), "There was no Bonjour endpoint for the stream")
+        receiver.sendTrackpad(.move(2, 0))
+        try await until { (self.streams.last?.trackpadDX ?? 0) >= 2 }
+        XCTAssertGreaterThanOrEqual(streams.last?.trackpadDX ?? 0, 2)
+        XCTAssertEqual(streams.count, 1)
+
+        client.userDisconnect()
+        mac.endSession("Switch to standalone Trackpad")
+        try await until { !receiver.connected }
+        client.connectTrackpad(macID: macID, name: "Studio", receiver: receiver)
+        try await until { self.connected(client) && receiver.trackpadOnlySessionID != nil }
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertEqual(receiver.trackpadOnlySessionID, client.attemptNonce)
+        XCTAssertFalse(receiver.sessionAudio)
+        XCTAssertNil(trusted.result(for: macID), "Trackpad must also work using the saved address alone")
+        let trackpad = try XCTUnwrap(streams.last)
+        XCTAssertEqual(streams.count, 2)
+        XCTAssertEqual(trackpad.request.mode, .trackpad)
+        receiver.sendTrackpad(.move(3, 0))
+        try await until { trackpad.trackpadDX >= 3 }
+        XCTAssertGreaterThanOrEqual(trackpad.trackpadDX, 3)
+    }
+
+    func testConnectionReadinessUsesFirstResultWhenWaitingAndCancellationAreQueued() async {
+        let failed = await TrustedConnections.ready { report in
+            report(.preparing)
+            report(.waiting(.posix(.ETIMEDOUT)))
+            report(.cancelled)
+        }
+        XCTAssertFalse(failed)
+        let connected = await TrustedConnections.ready { report in
+            report(.ready)
+            report(.cancelled)
+        }
+        XCTAssertTrue(connected)
+    }
+
+    func testSavedAddressWithWrongPairingKeyIsNeverAvailable() async throws {
+        let mac = makeHost(hasRelay: false)
+        mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac)
+        try await until { host.listeningPort(for: self.phoneID) != nil }
+        let (client, _, _) = try makePhone(key: SymmetricKey(size: .bits256), relay: false, browse: false)
+        let trusted = try XCTUnwrap(lastTrusted)
+        trusted.rememberDirectHosts(["127.0.0.1"], for: macID)
+        client.refreshAvailability()
+        try await until { if case .unavailable = client.localAvailability[self.macID] { return true }; return false }
+        guard case .unavailable = client.localAvailability[macID] else { return XCTFail("An unverified host must be unavailable") }
+        XCTAssertEqual(client.widgetChecks[macID]?[.wifi]?.ready, false)
+        XCTAssertTrue(streams.isEmpty)
+    }
+
+    func testFailedLANHandshakesDoNotBlockTheNextTrustedTrackpad() async throws {
+        let mac = makeHost(hasRelay: false)
+        mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac)
+        try await until { host.listeningPort(for: self.phoneID) != nil }
+        _ = try XCTUnwrap(host.listeningPort(for: phoneID))
+
+        _ = try makePhone(key: SymmetricKey(size: .bits256), relay: false, browse: false)
+        let untrusted = try XCTUnwrap(lastTrusted)
+        untrusted.rememberDirectHosts(["127.0.0.1"], for: macID)
+        for _ in 0..<8 {
+            let status = await untrusted.localControlStatus(for: macID)
+            XCTAssertNil(status)
+        }
+        XCTAssertTrue(streams.isEmpty)
+
+        let (client, receiver, _) = try makePhone(relay: false, browse: false)
+        try XCTUnwrap(lastTrusted).rememberDirectHosts(["127.0.0.1"], for: macID)
+        client.connect(macID: macID, name: "Studio", receiver: receiver, mode: .trackpad, route: .wifi)
+        try await until { self.connected(client) }
+        XCTAssertTrue(connected(client))
+        XCTAssertEqual(streams.first?.request.mode, .trackpad)
+        XCTAssertEqual(streams.count, 1)
+    }
+
+    func testAuthenticatedWiFiControlShowsWhichMacSettingBlocksThisPhone() async throws {
+        let mac = makeHost(hasRelay: false)
+        let host = try makeTrustedLANHost(mac)
+        try await until { host.listeningPort(for: self.phoneID) != nil }
+        let (client, receiver, _) = try makePhone(relay: false, browse: false)
+        try XCTUnwrap(lastTrusted).rememberDirectHosts(["127.0.0.1"], for: macID)
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until { self.failure(client) != nil }
+        XCTAssertTrue(try XCTUnwrap(failure(client)).contains("turn on Allow Remote Control"))
+        XCTAssertTrue(streams.isEmpty)
+
+        allowed = false
+        mac.setEnabled(true)
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until { self.failure(client) != nil }
+        XCTAssertTrue(try XCTUnwrap(failure(client)).contains("allow this phone under Devices"))
+        XCTAssertTrue(streams.isEmpty)
+    }
+
+    func testStandaloneTrackpadUsesPairedWiFiWithoutVideoAndConfirmsPressFeedback() async throws {
+        availability = "Screen Recording is disabled"
+        let mac = makeHost(trackpadAvailability: { nil })
+        mac.setEnabled(true)
+        _ = try makeTrustedLANHost(mac)
+        let (client, receiver, _) = try makePhone()
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        XCTAssertEqual(mac.mailboxStates[phoneID], "Reachable")
         var feedback: [PhoneInputFeedback] = []
         receiver.inputFeedback = { feedback.append($0) }
-        client.connect(macID: macID, name: "Studio", receiver: receiver, mode: .trackpad, route: .wifi)
+        receiver.setRemoteDisplayMatching(true)
+        client.connectTrackpad(macID: macID, name: "Studio", receiver: receiver)
         try await until { self.connected(client) && mac.active?.path == .direct }
         let stream = try XCTUnwrap(streams.last)
         XCTAssertTrue(connected(client))
         XCTAssertEqual(client.activeRoute, .wifi)
         XCTAssertEqual(stream.request.mode, .trackpad)
+        XCTAssertFalse(stream.request.localDesktop)
+        XCTAssertNil(stream.phoneDesktop)
+        XCTAssertNil(stream.matchesDisplay)
         XCTAssertEqual(receiver.trackpadOnlySessionID, client.attemptNonce)
         XCTAssertEqual(receiver.videoSize, .zero)
         XCTAssertFalse(receiver.sessionAudio)
@@ -381,13 +831,86 @@ final class RemoteCoordinatorTests: XCTestCase {
     }
 
     func testStandaloneTrackpadDeclinesWhenMacInputPermissionIsUnavailable() async throws {
-        let mac = makeHost(hasRelay: false, trackpadAvailability: { "Allow input control on the Mac." })
+        let mac = makeHost(trackpadAvailability: { "Allow input control on the Mac." })
         mac.setEnabled(true)
         _ = try makeTrustedLANHost(mac)
-        let (client, receiver, _) = try makePhone(relay: false)
-        client.connect(macID: macID, name: "Studio", receiver: receiver, mode: .trackpad, route: .wifi)
+        let (client, receiver, _) = try makePhone()
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        XCTAssertEqual(mac.mailboxStates[phoneID], "Reachable")
+        client.connectTrackpad(macID: macID, name: "Studio", receiver: receiver)
         try await until { self.failure(client) != nil }
         XCTAssertEqual(failure(client), "Allow input control on the Mac.")
+        XCTAssertEqual(wifiSupportCode(client), "WIFI-06")
+        XCTAssertFalse(receiver.connected)
+        XCTAssertTrue(streams.isEmpty)
+    }
+
+    func testTrackpadFallsBackWhenTheMacCannotBeFoundOnWiFi() async throws {
+        availability = "Screen Recording is disabled"
+        let mac = makeHost(trackpadAvailability: { nil })
+        mac.setEnabled(true)
+        let (client, receiver, _) = try makePhone(wifiDiscoveryTimeout: 0.3)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        client.connectTrackpad(macID: macID, name: "Studio", receiver: receiver)
+
+        try await until { self.connected(client) && mac.active?.path == .relay }
+        XCTAssertTrue(connected(client), failure(client) ?? "Trackpad did not connect")
+        XCTAssertEqual(mac.active?.path, .relay)
+        XCTAssertEqual(client.activeRoute, .awayFromHome)
+        XCTAssertTrue(client.wifiDiagnostic.contains("WIFI-01"))
+        XCTAssertEqual(streams.map { $0.request.mode }, [.trackpad])
+        XCTAssertEqual(receiver.trackpadOnlySessionID, client.attemptNonce)
+        XCTAssertEqual(receiver.videoSize, .zero)
+        XCTAssertFalse(receiver.sessionAudio)
+        receiver.sendTrackpad(.move(3, 0))
+        try await until { (self.streams.last?.trackpadDX ?? 0) >= 3 }
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(streams.last).trackpadDX, 3)
+    }
+
+    func testTrackpadFallsBackWhenWiFiAcceptsButDoesNotStartTrackpad() async throws {
+        let mac = makeHost(sendsWelcome: { $0 != 0 })
+        mac.setEnabled(true)
+        _ = try makeTrustedLANHost(mac)
+        let (client, receiver, _) = try makePhone(connectTimeout: 2)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        client.connectTrackpad(macID: macID, name: "Studio", receiver: receiver)
+
+        try await until { self.connected(client) && mac.active?.path == .relay }
+        XCTAssertTrue(connected(client), failure(client) ?? "Trackpad did not recover")
+        XCTAssertEqual(mac.active?.path, .relay)
+        XCTAssertEqual(client.activeRoute, .awayFromHome)
+        XCTAssertTrue(client.wifiDiagnostic.contains("WIFI-04"))
+        XCTAssertEqual(streams.map { $0.request.mode }, [.trackpad, .trackpad])
+        XCTAssertEqual(streams.first?.stops, 1)
+        XCTAssertEqual(receiver.videoSize, .zero)
+    }
+
+    func testTrackpadFallbackKeepsTheTailscaleRequirement() async throws {
+        let mac = makeHost()
+        mac.setEnabled(true)
+        let (client, receiver, defaults) = try makePhone(tailscaleCandidates: { _ in [] }, wifiDiscoveryTimeout: 0.3)
+        defaults.set(true, forKey: RemoteAccess.requireTailscaleKey)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        client.connectTrackpad(macID: macID, name: "Studio", receiver: receiver)
+
+        try await until { self.failure(client) != nil }
+        XCTAssertTrue(try XCTUnwrap(failure(client)).contains("Turn on Tailscale"))
+        XCTAssertFalse(receiver.connected)
+        XCTAssertTrue(streams.isEmpty)
+    }
+
+    func testCancelDuringWiFiDiscoveryDoesNotStartAwayFromHomeTrackpad() async throws {
+        let mac = makeHost()
+        mac.setEnabled(true)
+        let (client, receiver, _) = try makePhone(wifiDiscoveryTimeout: 0.3)
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" }
+        XCTAssertEqual(mac.mailboxStates[phoneID], "Reachable")
+        client.connectTrackpad(macID: macID, name: "Studio", receiver: receiver)
+        XCTAssertEqual(client.activeRoute, .wifi)
+        client.cancel()
+
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(client.phase, .idle)
         XCTAssertFalse(receiver.connected)
         XCTAssertTrue(streams.isEmpty)
     }
@@ -400,8 +923,16 @@ final class RemoteCoordinatorTests: XCTestCase {
         client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
         try await until { self.failure(client) != nil }
         XCTAssertTrue(try XCTUnwrap(failure(client)).contains("Wi-Fi"))
+        XCTAssertEqual(wifiSupportCode(client), "WIFI-01")
         XCTAssertFalse(receiver.connected)
         XCTAssertTrue(streams.isEmpty)
+        XCTAssertEqual(client.failedWiFiMacID, macID)
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .awayFromHome)
+        try await until { self.connected(client) && mac.active?.path == .relay }
+        XCTAssertTrue(connected(client))
+        XCTAssertEqual(mac.active?.path, .relay)
+        XCTAssertNil(client.failedWiFiMacID)
     }
 
     func testExplicitAwayFromHomeDoesNotStartNearbyCaptureWithoutRelay() async throws {
@@ -475,6 +1006,64 @@ final class RemoteCoordinatorTests: XCTestCase {
         XCTAssertNil(statusOnly, "a status poll after disconnect cannot start another desktop")
     }
 
+    /// Cable Mode connects; Disconnect holds the cable so a status poll cannot
+    /// restart it; choosing Cable Mode again lifts the hold and reconnects.
+    func testUserDisconnectHoldsCableUntilCableModeIsChosenAgain() async throws {
+        let mac = makeHost(hasRelay: false); mac.setEnabled(true)
+        let (client, receiver, _) = try makePhone(relay: false)
+        client.startCableAvailability()
+        try await until(3) { client.listeningCablePort != nil }
+        let controlPort = try XCTUnwrap(client.listeningCablePort)
+        func open(_ port: NWEndpoint.Port) async throws -> NWConnection {
+            let c = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+            let deadline = Task { try? await Task.sleep(nanoseconds: 1_000_000_000); if !Task.isCancelled { c.cancel() } }
+            defer { deadline.cancel() }
+            guard await TrustedConnections.ready(c) else { c.cancel(); throw TrustedConnections.RequestError.closed }
+            return c
+        }
+        func poll() async throws -> RemoteCableControl.Intent? {
+            let socket = try await open(controlPort)
+            let deadline = Task {
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                socket.cancel()
+            }
+            defer { deadline.cancel(); socket.cancel() }
+            return try await RemoteCableControl.poll(on: socket, mac: macID, key: { $0 == self.phoneID ? self.pairKey : nil },
+                                                     availability: { mac.cableAvailability(for: $0) })
+        }
+        func chooseCableMode() async throws {
+            client.connect(macID: macID, name: "Studio", receiver: receiver, route: .usb)
+            var intent: RemoteCableControl.Intent?
+            for _ in 0..<20 {
+                intent = try await poll()
+                if intent != nil { break }
+                try await Task.sleep(nanoseconds: 30_000_000)
+            }
+            let request = try XCTUnwrap(intent)
+            let port = try XCTUnwrap(NWEndpoint.Port(rawValue: request.port))
+            mac.handleCable(request.peer, nonce: request.nonce) { try await open(port) }
+            try await until { self.connected(client) && mac.active?.path == .usb }
+        }
+
+        try await chooseCableMode()
+        XCTAssertFalse(receiver.isCableHeld())
+        XCTAssertEqual(streams.count, 1)
+
+        client.userDisconnect()
+        XCTAssertTrue(receiver.isCableHeld(), "a user Disconnect holds the cable")
+        XCTAssertFalse(connected(client))
+        mac.endSession("The phone closed the session.")   // what the real Mac does on `closing`
+        let statusOnly = try await poll()
+        XCTAssertNil(statusOnly, "with the cable still attached, a status poll cannot restart Cable Mode")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(connected(client)); XCTAssertEqual(streams.count, 1)
+
+        try await chooseCableMode()
+        XCTAssertFalse(receiver.isCableHeld(), "choosing Cable Mode lifts the hold")
+        XCTAssertEqual(mac.active?.path, .usb)
+        XCTAssertEqual(streams.count, 2, "Cable Mode reconnects normally")
+    }
+
     func testAuthenticatedNearbyMacMigratesSavedRelayWithoutQRAndPersistsIt() async throws {
         let mac = makeHost(); mac.setEnabled(true)
         let lan = try makeTrustedLANHost(mac)
@@ -534,16 +1123,64 @@ final class RemoteCoordinatorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(streams.last?.trackpadDX ?? 0, 2, "input reached the Mac stream through the coordinators")
     }
 
+    /// Remote Access carries the same TLS-PSK `widgetSnapshotV1` exchange as
+    /// Wi-Fi: the relay joins it to the phone's paired listener on the Mac.
+    func testScreenPreviewTravelsOverRemoteAccessToThePairedListener() async throws {
+        var lan: TrustedConnections?
+        let mac = makeHost(previewPort: { lan?.listeningPort(for: $0) }); mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac); lan = host
+        let jpeg = try XCTUnwrap(MacScreenPreview.fixtureImage().flatMap(MacScreenPreview.jpeg))
+        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: jpeg, capturedAt: Date()))
+        var requests: [String] = []
+        host.widgetSnapshotHandler = { peer in requests.append(peer); return .success(snapshot) }
+        try await until { mac.mailboxStates[self.phoneID] == "Reachable" && host.listeningPort(for: self.phoneID) != nil }
+        let (client, _, _) = try makePhone(browse: false)
+        XCTAssertTrue(client.canRelayPreview(for: macID))
+        XCTAssertNil(client.relayPreviewSupport[macID])
+        let received = try await client.requestScreenSnapshot(for: macID)
+        XCTAssertEqual(client.relayPreviewSupport[macID], true, "a cold refresh verifies relay preview support")
+        XCTAssertEqual(received.jpeg, jpeg)
+        XCTAssertEqual(requests, [phoneID], "the paired listener answered once, for this phone")
+        XCTAssertTrue(streams.isEmpty, "a preview never starts a Remote Control stream")
+        XCTAssertNil(mac.active)
+
+        allowed = false
+        do {
+            _ = try await client.requestScreenSnapshot(for: macID)
+            XCTFail("expected the Mac to decline")
+        } catch let failure as MacWidgetSnapshot.Failure {
+            XCTAssertEqual(failure.kind, .declined)
+        }
+        XCTAssertEqual(requests, [phoneID])
+    }
+
+    func testRelayedPreviewRespectsTheTailscaleOnlySetting() async throws {
+        let (client, _, defaults) = try makePhone(browse: false)
+        XCTAssertTrue(client.canRelayPreview(for: macID))
+        defaults.set(true, forKey: RemoteAccess.requireTailscaleKey)
+        XCTAssertFalse(client.canRelayPreview(for: macID), "Away from Home limited to Tailscale never uses the relay")
+        do {
+            _ = try await client.requestScreenSnapshot(for: macID)
+            XCTFail("expected the Tailscale limitation to be explained")
+        } catch let failure as MacWidgetSnapshot.Failure {
+            XCTAssertTrue(failure.message.contains("Require Tailscale"))
+        }
+    }
+
     func testSecondDisplayViaRelayKeepsItsModeThroughStreamAndReconnect() async throws {
         noDirect = true
         let host = makeHost()
         host.setEnabled(true)
         try await until { host.mailboxStates[phoneID] == "Reachable" }
         let (client, receiver, _) = try makePhone()
+        receiver.setRemoteDisplayMatching(true)
         client.connect(macID: macID, name: "Studio", receiver: receiver, mode: .secondDisplay)
         try await until { self.connected(client) && receiver.videoSize != .zero }
         let stream = try XCTUnwrap(streams.last)
         XCTAssertEqual(stream.request.mode, .secondDisplay)
+        XCTAssertFalse(stream.request.localDesktop)
+        XCTAssertNil(stream.phoneDesktop)
+        XCTAssertNil(stream.matchesDisplay)
         XCTAssertEqual(host.active?.path, .relay)
         XCTAssertTrue(receiver.remoteSecondDisplay)
         XCTAssertEqual(receiver.videoSize, CGSize(width: 640, height: 360))
@@ -559,7 +1196,7 @@ final class RemoteCoordinatorTests: XCTestCase {
         XCTAssertEqual(client.phase, .idle)
     }
 
-    func testSecondDisplayOnAnOlderMacRequestsUpdateWithoutStartingDesktop() async throws {
+    func testUnsupportedModesOnAnOlderMacRequestUpdateWithoutStartingDesktop() async throws {
         let keys = RemoteAccess.Keys(pairingKey: pairKey)
         let oldMac = RemoteMailbox(server: address, route: keys.macRoute)
         defer { oldMac.cancel() }
@@ -586,6 +1223,32 @@ final class RemoteCoordinatorTests: XCTestCase {
         try await until { if case .failed = client.phase { return true }; return false }
         XCTAssertEqual(received, [.probe])
         XCTAssertEqual(client.phase, .failed("Update SideExtend on your Mac to use Second Display away from home."))
+        XCTAssertFalse(receiver.connected)
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, mode: .trackpad, route: .awayFromHome)
+        try await until { self.failure(client) != nil }
+        XCTAssertEqual(received, [.probe, .probe])
+        XCTAssertEqual(client.phase, .failed("Update SideExtend on your Mac to use Trackpad away from home."))
+        XCTAssertFalse(receiver.connected)
+
+        do {
+            _ = try await client.requestScreenSnapshot(for: macID)
+            XCTFail("expected an update message for an older Mac on Remote Access")
+        } catch let failure as MacWidgetSnapshot.Failure {
+            XCTAssertEqual(failure.kind, .unsupported)
+        }
+        XCTAssertEqual(received, [.probe, .probe, .probe])
+
+        let lan = try makeTrustedLANHost(makeHost(), publishService: { _, _ in })
+        try await until { lan.listeningPort(for: self.phoneID) != nil }
+        let jpeg = try XCTUnwrap(MacScreenPreview.fixtureImage().flatMap(MacScreenPreview.jpeg))
+        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: jpeg, capturedAt: Date()))
+        lan.widgetSnapshotHandler = { _ in .success(snapshot) }
+        let trusted = try XCTUnwrap(lastTrusted)
+        trusted.rememberDirectHosts(["127.0.0.1"], for: macID)
+        let fallback = try await client.requestScreenSnapshot(for: macID)
+        XCTAssertEqual(fallback.jpeg, jpeg)
+        XCTAssertEqual(received, [.probe, .probe, .probe, .probe])
         XCTAssertFalse(receiver.connected)
     }
 

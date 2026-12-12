@@ -25,6 +25,9 @@ final class VirtualDisplay {
 
     private var originRestore: OriginRestore
     private var phoneArrangementInProgress = false
+    /// Remote Control's phone desktop: the Mac's display mirrors it on purpose,
+    /// and its mode is chosen for this app only.
+    private let temporary: Bool
     private let onOriginChange: ((CGPoint, CGSize) -> Void)?
     /// Called once on the main thread when macOS keeps refusing a 2x target
     /// (or keeps dropping it from the mode list), with the refused size. The
@@ -45,7 +48,9 @@ final class VirtualDisplay {
           descriptorMaxPixelsPerAxis: Int, sizeInMillimeters: CGSize,
           serialNum: UInt32 = 0x0001, productID: UInt32 = 0x4F53,
           restoreOrigin: CGPoint? = nil,
-          onOriginChange: ((CGPoint, CGSize) -> Void)? = nil) {
+          onOriginChange: ((CGPoint, CGSize) -> Void)? = nil,
+          temporary: Bool = false) {
+        self.temporary = temporary
         self.pointsWide = pointsWide
         self.pointsHigh = pointsHigh
         self.scale = scale < 2 ? 1 : 2
@@ -104,9 +109,9 @@ final class VirtualDisplay {
                 do {
                     guard let self else { return }
                     if self.resizesInFlight == 0 {
-                        self.ensureNotMirrored()
+                        if !self.temporary { self.ensureNotMirrored() }
                         if self.selectTargetMode(recover: settled) { settled = true }
-                        self.manageOrigin()
+                        if !self.temporary { self.manageOrigin() }
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(settled ? 2000 : 200))
@@ -200,6 +205,11 @@ final class VirtualDisplay {
         return true
     }
 
+    /// Select the target mode now rather than on the next enforcement tick.
+    func selectModeNow() {
+        if resizesInFlight == 0 { selectTargetMode() }
+    }
+
     /// Non-zero while `resize` waits for WindowServer's placement.
     private var resizesInFlight = 0
 
@@ -257,7 +267,7 @@ final class VirtualDisplay {
         var config: CGDisplayConfigRef?
         CGBeginDisplayConfiguration(&config)
         CGConfigureDisplayWithDisplayMode(config, display.displayID, hidpi, nil)
-        let err = CGCompleteDisplayConfiguration(config, .permanently)
+        let err = CGCompleteDisplayConfiguration(config, temporary ? .forAppOnly : .permanently)
         if err == .success {
             hidpiRefusals = 0
             Log.info("display mode (re)selected: \(hidpi.width)x\(hidpi.height)@\(scale)x (result 0)")
@@ -331,8 +341,9 @@ final class VirtualDisplay {
     /// so a stable serial means it's restored every session and the device is
     /// stuck mirroring. Detaching is enforcement, not a one-shot: like the
     /// HiDPI mode, re-break it whenever macOS re-mirrors it. Mirror mode never
-    /// builds a VirtualDisplay (it captures the main display instead), so a
-    /// VirtualDisplay in a mirror set is always wrong — safe to always undo.
+    /// builds a VirtualDisplay (it captures the main display instead), so an
+    /// extend display in a mirror set is always wrong — safe to always undo.
+    /// The phone desktop (`temporary`) is mirrored on purpose and opts out.
     private func ensureNotMirrored() {
         let id = display.displayID
         // boolean_t is Int32: CoreGraphics returns 1 for mirrored, 0 for not mirrored,
@@ -405,5 +416,69 @@ enum DisplayUnits {
             if !ids.contains(where: list.prefix(Int(count)).contains) { return }
             try? await Task.sleep(for: .milliseconds(50))
         }
+    }
+}
+
+@MainActor
+final class LivePhoneDesktopSystem: PhoneDesktopSystem {
+    private let name: String
+    private let serial: UInt32
+    private var display: VirtualDisplay?
+
+    nonisolated init(name: String, serial: UInt32) {
+        self.name = name
+        self.serial = serial
+    }
+
+    func topology() -> PhoneDesktopTopology {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetOnlineDisplayList(count, &ids, &count)
+        return PhoneDesktopTopology(online: ids.prefix(Int(count)).map {
+            .init(id: $0, sideExtend: CGDisplayVendorNumber($0) == 0x5043, mirrored: CGDisplayIsInMirrorSet($0) == 1)
+        }, main: CGMainDisplayID())
+    }
+
+    func createDisplay(_ canvas: VirtualCanvasSize, descriptorMaxPixelsPerAxis: Int) -> CGDirectDisplayID? {
+        // productID 0x5044 keeps it apart from this phone's Second Display identity.
+        display = VirtualDisplay(name: name, pointsWide: canvas.pointsWide, pointsHigh: canvas.pointsHigh,
+                                 scale: canvas.scale, descriptorMaxPixelsPerAxis: descriptorMaxPixelsPerAxis,
+                                 sizeInMillimeters: canvas.pointsWide >= canvas.pointsHigh
+                                     ? CGSize(width: 147, height: 68) : CGSize(width: 68, height: 147),
+                                 serialNum: serial, productID: 0x5044, temporary: true)
+        return display?.displayID
+    }
+
+    func resizeDisplay(_ canvas: VirtualCanvasSize) async -> Bool {
+        guard let display else { return false }
+        return await display.resize(pointsWide: canvas.pointsWide, pointsHigh: canvas.pointsHigh,
+                                    scale: canvas.scale, movingTo: nil)
+    }
+
+    func readback(display id: CGDirectDisplayID, follower: CGDirectDisplayID) -> PhoneDesktopReadback {
+        let mode = CGDisplayCopyDisplayMode(id)
+        return PhoneDesktopReadback(points: CGDisplayBounds(id).size,
+                                    pixels: PixelSize(width: mode?.pixelWidth ?? 0, height: mode?.pixelHeight ?? 0),
+                                    main: CGMainDisplayID(), followerMaster: CGDisplayMirrorsDisplay(follower))
+    }
+
+    func mirror(_ follower: CGDirectDisplayID, of master: CGDirectDisplayID) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+        guard CGConfigureDisplayMirrorOfDisplay(config, follower, master) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        let result = CGCompleteDisplayConfiguration(config, .forAppOnly)
+        Log.info("Remote Control: display \(follower) mirrors \(master) for this app (result \(result.rawValue))")
+        return result == .success
+    }
+
+    func releaseDisplay() { display = nil }
+
+    func settle() async {
+        display?.selectModeNow()
+        try? await Task.sleep(for: .milliseconds(100))
     }
 }

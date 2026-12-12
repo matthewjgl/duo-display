@@ -50,6 +50,14 @@ final class InputInjector {
     private let warpPointer: (CGPoint) -> Bool
     private let physicalButtonHeld: () -> Bool
     private let canControl: () -> Bool
+    private let windowsProvider: () -> [WindowControlGate.Window]
+    private let frontmostPID: () -> Int32?
+    /// Window view: a press or key was refused because the shown window is
+    /// covered, gone or not frontmost. Called under the input lock, so the
+    /// owner only dispatches (it raises the window asynchronously).
+    var onWindowRefused: (() -> Void)?
+    /// Scroll arrives at display rate; one window-list read (~1 ms) per 250 ms is enough for it.
+    private var scrollWindows: (at: Double, list: [WindowControlGate.Window])?
     private var penDown = false
     // A real event source (vs nil) plus non-zero clickState on down/up: menu
     // tracking treats sourceless/zero-click synthetic clicks as malformed — menus
@@ -82,6 +90,36 @@ final class InputInjector {
     private var penClickSession: PenClickSession?
     private var penLastClick: PenCompletedClick?
 
+    /// Keys and buttons a keyboard or mouse on the phone holds down here
+    /// (PROTOCOL.md 6.14). Every release path posts the matching ups.
+    private struct HeldHardwareInput {
+        struct Press { let number: Int64; let clickState: Int; let location: CGPoint }
+        /// Non-modifier keys -> last down or repeat.
+        var keys: [Int: Double] = [:]
+        var modifiers: Set<Int> = []
+        var buttons: [HardwareMouseButton: Press] = [:]
+        var capsLock = false
+        var lastTraffic = -Double.infinity
+        var lastClick: (button: HardwareMouseButton, up: Double, location: CGPoint, clickState: Int)?
+
+        var flags: UInt64 {
+            modifiers.reduce(capsLock ? HIDKeyMap.alphaShiftMask : 0) { $0 | (HIDKeyMap.modifierMasks[$1] ?? 0) }
+        }
+        var holding: Bool { !keys.isEmpty || !modifiers.isEmpty || !buttons.isEmpty }
+
+        func clickState(_ button: HardwareMouseButton, at point: CGPoint, now: Double) -> Int {
+            guard let last = lastClick, last.button == button, now - last.up <= SystemClickMetrics.interval,
+                  hypot(point.x - last.location.x, point.y - last.location.y) <= SystemClickMetrics.distance else { return 1 }
+            return last.clickState + 1
+        }
+    }
+    private var hardware = HeldHardwareInput()
+    /// Held phone modifiers ride on every mouse and scroll event (Command-click,
+    /// Shift-drag); nil keeps the event source's own flags.
+    private var hardwareFlags: CGEventFlags? { hardware.flags == 0 ? nil : CGEventFlags(rawValue: hardware.flags) }
+    static let hardwareKeyTimeout = 1.0
+    static let hardwareIdleTimeout = 3.0
+
     init(displayID: CGDirectDisplayID,
          boundsProvider: @escaping (CGDirectDisplayID) -> CGRect = { CGDisplayBounds($0) },
          cursorProvider: @escaping () -> CGPoint = { CGEvent(source: nil)?.location ?? .zero },
@@ -90,8 +128,11 @@ final class InputInjector {
          pixelsWideProvider: @escaping (CGDirectDisplayID) -> Int = { CGDisplayPixelsWide($0) },
          warp: @escaping (CGPoint) -> Bool = InputInjector.systemWarp,
          physicalButtonHeld: @escaping () -> Bool = InputInjector.systemButtonHeld,
-         canControl: @escaping () -> Bool = { InputInjector.hasInputControlPermission }) {
+         canControl: @escaping () -> Bool = { InputInjector.hasInputControlPermission },
+         windows: @escaping () -> [WindowControlGate.Window] = InputInjector.onScreenWindows,
+         frontmostPID: @escaping () -> Int32? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }) {
         self.view = DisplayViewMapping(displayID: displayID); self.displayBounds = boundsProvider; self.cursorProvider = cursorProvider
+        self.windowsProvider = windows; self.frontmostPID = frontmostPID
         self.warpPointer = warp; self.physicalButtonHeld = physicalButtonHeld; self.canControl = canControl
         self.displayPixelsWide = pixelsWideProvider
         self.displaysProvider = displaysProvider
@@ -136,7 +177,7 @@ final class InputInjector {
         guard canControl() else { return .permissionDenied }
         guard let center = ManualPointerCentering.center(of: bounds) else { return .invalidTarget }
         inputLock.lock(); defer { inputLock.unlock() }
-        guard !isDown, !relativeDown, !penDown, !physicalButtonHeld() else { return .inputHeld }
+        guard !isDown, !relativeDown, !penDown, hardware.buttons.isEmpty, !physicalButtonHeld() else { return .inputHeld }
         let before = cursorProvider()
         guard warpPointer(center) else { return .failed }
         pointerRemainder = .zero
@@ -152,6 +193,50 @@ final class InputInjector {
     }
     static func systemButtonHeld() -> Bool {
         [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.combinedSessionState, button: $0) }
+    }
+
+    /// Normal-level on-screen windows, front to back, including SideExtend.
+    static func onScreenWindows() -> [WindowControlGate.Window] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.compactMap { info in
+            guard info[kCGWindowLayer as String] as? Int == 0,
+                  let id = info[kCGWindowNumber as String] as? UInt32,
+                  let pid = info[kCGWindowOwnerPID as String] as? Int32,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: dictionary) else { return nil }
+            return WindowControlGate.Window(id: id, pid: pid, frame: frame)
+        }
+    }
+
+    /// Window view only: may a press at `point` reach the shown window?
+    /// Display views always admit. Caller holds `inputLock`.
+    private func windowAdmitsPress(at point: CGPoint) -> Bool {
+        guard let target = view.window else { return true }
+        if WindowControlGate.admitsPress(at: point, target: target, windows: windowsProvider()) { return true }
+        onWindowRefused?()
+        return false
+    }
+
+    /// Window view only: `windowAdmitsPress` for scrolling, on a short-lived list.
+    private func windowAdmitsScroll(at point: CGPoint) -> Bool {
+        guard let target = view.window else { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        if scrollWindows.map({ now - $0.at > 0.25 }) ?? true { scrollWindows = (now, windowsProvider()) }
+        if WindowControlGate.admitsPress(at: point, target: target, windows: scrollWindows?.list ?? []) { return true }
+        scrollWindows = nil
+        onWindowRefused?()
+        return false
+    }
+
+    /// Window view only: the window must lead its app's visible window order.
+    private func windowAdmitsKeys(pid: Int32? = nil) -> Bool {
+        guard let target = view.window else { return true }
+        let frontmost = frontmostPID()
+        if (pid == nil || pid == frontmost),
+           WindowControlGate.admitsKeys(frontmost: frontmost, target: target, windows: windowsProvider()) { return true }
+        onWindowRefused?()
+        return false
     }
 
     private static func activeDisplayBounds() -> [CGRect] {
@@ -176,6 +261,10 @@ final class InputInjector {
            !(abs(expect.x-current.x) <= PointerWire.pressTolerance && abs(expect.y-current.y) <= PointerWire.pressTolerance) {
             return .refused("moved")
         }
+        if ["click", "secondaryClick", "dragBegan"].contains(action), !windowAdmitsPress(at: current) {
+            return .refused("window")
+        }
+        if action == "scroll", !windowAdmitsScroll(at: current) { return .refused("window") }
         switch action {
         case "move":
             // Keep sub-point gain across packets without remembering an absolute
@@ -186,9 +275,15 @@ final class InputInjector {
                                                  displays: displaysProvider())
             pointerRemainder = step.remainder
             guard let point = step.point else { return .handled }
-            postMouse(relativeDown ? .leftMouseDragged : .mouseMoved, point: point,
-                      movement: CGPoint(x: point.x - current.x, y: point.y - current.y),
-                      number: trackpadPressNumber)
+            let movement = CGPoint(x: point.x - current.x, y: point.y - current.y)
+            // A button held by the phone's mouse drags with its own press number.
+            if !relativeDown, let button = hardware.buttons.keys.min(), let press = hardware.buttons[button] {
+                postMouse(Self.mouseType(button, phase: .drag), point: point, button: button.cgButton,
+                          movement: movement, number: press.number)
+            } else {
+                postMouse(relativeDown ? .leftMouseDragged : .mouseMoved, point: point,
+                          movement: movement, number: trackpadPressNumber)
+            }
             relativeLedger.posted(point,now:now)
         case "dragBegan":
             guard !relativeDown else { return .ignored }
@@ -216,6 +311,7 @@ final class InputInjector {
             guard x != 0 || y != 0,
                   let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                                       wheel1: Int32(y), wheel2: Int32(x), wheel3: 0) else { return .handled }
+            if let flags = hardwareFlags { event.flags = flags }
             postEvent(event)
         default: return .ignored
         }
@@ -241,7 +337,26 @@ final class InputInjector {
     @discardableResult
     func handleGestureShortcut(_ shortcut:TrackpadShortcut,post:((CGEvent)->Void)? = nil,secureInput:Bool = IsSecureEventInputEnabled()) -> Bool {
         guard shortcut.valid else { return false }
+        // System shortcuts (Mission Control, app switching) leave the shown window.
+        inputLock.lock(); let windowView = view.window != nil; inputLock.unlock()
+        if windowView { return false }
         return postKeyChord(key:shortcut.key,modifiers:shortcut.modifiers,post:post,secureInput:secureInput)
+    }
+    /// A media or brightness key as the keyboard sends it: an NX system-defined
+    /// event (subtype 8), press then release. These keys type nothing.
+    @discardableResult
+    func postSystemKey(_ key: MacSystemKey, post: ((CGEvent) -> Void)? = nil) -> Bool {
+        guard post != nil || Self.hasInputControlPermission else { return false }
+        var events: [CGEvent] = []
+        for down in [true, false] {
+            guard let event = NSEvent.otherEvent(with: .systemDefined, location: .zero,
+                                                 modifierFlags: NSEvent.ModifierFlags(rawValue: down ? 0xA00 : 0xB00),
+                                                 timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
+                                                 data1: key.data1(down: down), data2: -1)?.cgEvent else { return false }
+            events.append(event)
+        }
+        for event in events { if let post { post(event) } else { postEvent(event) } }
+        return true
     }
     /// macOS's standard Lock Screen shortcut, Control-Command-Q (`macAction` lock).
     @discardableResult
@@ -265,6 +380,7 @@ final class InputInjector {
         guard post != nil || Self.hasInputControlPermission else { return false }
         var success = true
         inputLock.lock(); defer { inputLock.unlock() }
+        guard windowAdmitsKeys(pid: pid) else { return false }
         func key(_ code: CGKeyCode, unicode: [UniChar]? = nil, flags: CGEventFlags = []) {
             guard let down = CGEvent(keyboardEventSource:source,virtualKey:code,keyDown:true),
                   let up = CGEvent(keyboardEventSource:source,virtualKey:code,keyDown:false) else { success = false; return }
@@ -303,10 +419,11 @@ final class InputInjector {
     }
     @discardableResult
     private func postMouse(_ type: CGEventType, point: CGPoint, clicks: Int = 1, right: Bool = false,
-                           movement: CGPoint? = nil, number: Int64? = nil) -> Bool {
+                           button: CGMouseButton? = nil, movement: CGPoint? = nil, number: Int64? = nil) -> Bool {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point,
-                                  mouseButton: right ? .right : .left) else { return false }
+                                  mouseButton: button ?? (right ? .right : .left)) else { return false }
         lastPostedPoint = point
+        if let flags = hardwareFlags { event.flags = flags }
         if let movement {
             // Public Quartz relative fields must agree with the mapped global
             // position, including display-edge clipping. Window tracking can
@@ -333,11 +450,140 @@ final class InputInjector {
         if let number = trackpadPressNumber { postMouse(.leftMouseUp, point: releasePoint, clicks: 0, number: number) }
         touchPressNumber = nil
         trackpadPressNumber = nil
+        releaseHardware(at: releasePoint)
         if penDown { postTabletPoint(phase: .up, x: nil, y: nil, pressure: 0, tiltX: 0, tiltY: 0, rotation: 0) }
         penDown = false
         if inRange { setProximity(entering: false, at: cursorProvider()) }
     }
     deinit { releaseAll() }
+
+    // MARK: - Keyboard and mouse on the phone (PROTOCOL.md 6.14)
+
+    /// An admitted `hwKey` or `hwMouse`, posted at the HID tap like a keyboard
+    /// or mouse plugged into this Mac. A press of something already held only
+    /// refreshes it (the phone's heartbeat); a release of something not held
+    /// is ignored. True when the event was applied.
+    @discardableResult
+    func handleHardware(_ event: HardwareInputEvent, now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
+        inputLock.lock(); defer { inputLock.unlock() }
+        hardware.lastTraffic = now
+        switch event {
+        case .key(let usage, let down, let isRepeat):
+            // Presses only; every release still reaches the Mac.
+            if down, HIDKeyMap.systemKeys[usage] == nil, !windowAdmitsKeys() { return false }
+            if let key = HIDKeyMap.systemKeys[usage] { return down && !isRepeat && postSystemKey(key, post: postEvent) }
+            guard let code = HIDKeyMap.keyCodes[usage] else { return false }
+            if HIDKeyMap.isModifier(usage) {
+                if down { guard hardware.modifiers.insert(usage).inserted else { return true } }
+                else { guard hardware.modifiers.remove(usage) != nil else { return false } }
+                return postHardwareKey(code, down: down, flagsChanged: true)
+            }
+            if usage == HIDKeyMap.capsLock {
+                guard down, !isRepeat else { return false }
+                hardware.capsLock.toggle()
+                return postHardwareKey(code, down: hardware.capsLock, flagsChanged: true)
+            }
+            if down {
+                let held = hardware.keys[usage] != nil
+                hardware.keys[usage] = now
+                if held && !isRepeat { return true }
+                return postHardwareKey(code, down: true, autorepeat: held, extraFlags: HIDKeyMap.keyFlags(usage))
+            }
+            guard hardware.keys.removeValue(forKey: usage) != nil else { return false }
+            return postHardwareKey(code, down: false, extraFlags: HIDKeyMap.keyFlags(usage))
+        case .button(let button, let down):
+            let point = relativeLedger.base(observation: cursorProvider(), now: ProcessInfo.processInfo.systemUptime)
+            guard point.x.isFinite, point.y.isFinite else { return false }
+            if down {
+                guard hardware.buttons[button] == nil else { return true }
+                guard windowAdmitsPress(at: point) else { return false }
+                let clickState = hardware.clickState(button, at: point, now: now)
+                let number = nextMouseEventNumber()
+                guard postMouse(Self.mouseType(button, phase: .down), point: point, clicks: clickState,
+                                button: button.cgButton, number: number) else { return false }
+                hardware.buttons[button] = .init(number: number, clickState: clickState, location: point)
+                return true
+            }
+            guard let press = hardware.buttons.removeValue(forKey: button) else { return false }
+            postMouse(Self.mouseType(button, phase: .up), point: point, clicks: press.clickState,
+                      button: button.cgButton, number: press.number)
+            // A press that travelled beyond the double-click distance ends the chain.
+            let still = hypot(point.x - press.location.x, point.y - press.location.y) <= SystemClickMetrics.distance
+            hardware.lastClick = still ? (button, now, press.location, press.clickState) : nil
+            return true
+        }
+    }
+
+    /// Watchdog: releases a key the phone stopped repeating, everything once
+    /// the phone goes quiet, and every key while Secure Event Input is on.
+    /// True while anything is still held.
+    @discardableResult
+    func expireHardwareInput(now: Double = ProcessInfo.processInfo.systemUptime,
+                             secureInput: Bool = IsSecureEventInputEnabled()) -> Bool {
+        inputLock.lock(); defer { inputLock.unlock() }
+        guard hardware.holding else { return false }
+        if now - hardware.lastTraffic > Self.hardwareIdleTimeout {
+            releaseHardware(at: relativeLedger.base(observation: cursorProvider(), now: ProcessInfo.processInfo.systemUptime))
+            return false
+        }
+        let stale = hardware.keys.filter { secureInput || now - $0.value > Self.hardwareKeyTimeout }.map(\.key)
+        for usage in stale.sorted() { releaseHardwareKey(usage) }
+        if secureInput { for usage in hardware.modifiers.sorted() { releaseHardwareModifier(usage) } }
+        return hardware.holding
+    }
+
+    static var secureEventInputEnabled: Bool { IsSecureEventInputEnabled() }
+
+    /// Ups for everything the phone's keyboard and mouse hold: buttons first
+    /// with click state 0 (no synthesized click), then keys, modifiers and
+    /// Caps Lock. Under the input lock.
+    private func releaseHardware(at point: CGPoint) {
+        for (button, press) in hardware.buttons.sorted(by: { $0.key < $1.key }) {
+            postMouse(Self.mouseType(button, phase: .up), point: point, clicks: 0, button: button.cgButton, number: press.number)
+        }
+        hardware.buttons.removeAll()
+        for usage in hardware.keys.keys.sorted() { releaseHardwareKey(usage) }
+        for usage in hardware.modifiers.sorted() { releaseHardwareModifier(usage) }
+        if hardware.capsLock, let code = HIDKeyMap.keyCodes[HIDKeyMap.capsLock] {
+            hardware.capsLock = false
+            postHardwareKey(code, down: false, flagsChanged: true)
+        }
+        hardware.lastClick = nil
+    }
+    private func releaseHardwareKey(_ usage: Int) {
+        guard hardware.keys.removeValue(forKey: usage) != nil, let code = HIDKeyMap.keyCodes[usage] else { return }
+        postHardwareKey(code, down: false, extraFlags: HIDKeyMap.keyFlags(usage))
+    }
+    private func releaseHardwareModifier(_ usage: Int) {
+        guard hardware.modifiers.remove(usage) != nil, let code = HIDKeyMap.keyCodes[usage] else { return }
+        postHardwareKey(code, down: false, flagsChanged: true)
+    }
+    /// The Mac tracks held modifiers itself: every key event carries exactly
+    /// the phone's held flags (after this event), plus the key's own flags.
+    @discardableResult
+    private func postHardwareKey(_ code: CGKeyCode, down: Bool, flagsChanged: Bool = false,
+                                 autorepeat: Bool = false, extraFlags: UInt64 = 0) -> Bool {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return false }
+        if flagsChanged { event.type = .flagsChanged }
+        event.flags = CGEventFlags(rawValue: hardware.flags | extraFlags)
+        if autorepeat { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        postEvent(event)
+        return true
+    }
+    private enum MousePhase { case down, up, drag }
+    private static func mouseType(_ button: HardwareMouseButton, phase: MousePhase) -> CGEventType {
+        switch (button, phase) {
+        case (.left, .down): return .leftMouseDown
+        case (.left, .up): return .leftMouseUp
+        case (.left, .drag): return .leftMouseDragged
+        case (.right, .down): return .rightMouseDown
+        case (.right, .up): return .rightMouseUp
+        case (.right, .drag): return .rightMouseDragged
+        case (.middle, .down): return .otherMouseDown
+        case (.middle, .up): return .otherMouseUp
+        case (.middle, .drag): return .otherMouseDragged
+        }
+    }
 
     /// Touch control posts CGEvents; check the permission for that capability,
     /// rather than trust for reading/manipulating other apps' AX element trees.
@@ -360,7 +606,7 @@ final class InputInjector {
     func handleTouch(phase: String, x: Double, y: Double) {
         inputLock.lock(); defer { inputLock.unlock() }
         // Global CG coords, y-down. The own display maps exactly as before.
-        let point = view.globalPoint(x: x, y: y, bounds: displayBounds(displayID))
+        let point = view.globalPoint(x: x, y: y, bounds: view.bounds(display: displayBounds))
 
         // Click count on the release. A cancel means "a second finger joined,
         // this was a scroll, not a tap" — but there is no CGEvent for undoing a
@@ -372,7 +618,7 @@ final class InputInjector {
         let posted: Bool
         switch phase {
         case "began":
-            guard !isDown else { return }
+            guard !isDown, windowAdmitsPress(at: point) else { return }
             let number = nextMouseEventNumber()
             posted = postMouse(.leftMouseDown, point: point, number: number)
             if posted { touchPressNumber = number }
@@ -393,7 +639,8 @@ final class InputInjector {
     /// Scroll events take points, so convert via the display's pixel scale.
     func handleScroll(dx: Double, dy: Double) {
         inputLock.lock(); defer { inputLock.unlock() }
-        let bounds = displayBounds(displayID)
+        let bounds = view.bounds(display: displayBounds)
+        guard windowAdmitsScroll(at: cursorProvider()) else { return }
         // Deltas are video pixels. On the own display those are its pixels; a
         // viewed display is scaled into the frame, so convert through that.
         let pixels: Double
@@ -418,6 +665,7 @@ final class InputInjector {
                                   wheel1: Int32(y),
                                   wheel2: Int32(x),
                                   wheel3: 0) else { return }
+        if let flags = hardwareFlags { event.flags = flags }
         postEvent(event)
     }
 
@@ -434,6 +682,7 @@ final class InputInjector {
         // is available for testing. rotation on the wire is always 0 for now.
         _ = rotation
         let p = screenPoint(nx: x, ny: y)
+        if phase == "down", !penDown, !windowAdmitsPress(at: p) { return }
         if phase == "down", !inRange {
             setProximity(entering: true, at: p)
         }
@@ -582,10 +831,20 @@ final class InputInjector {
     }
 
     private func screenPoint(nx: Double, ny: Double) -> CGPoint {
-        view.globalPoint(x: nx, y: ny, bounds: displayBounds(displayID))
+        view.globalPoint(x: nx, y: ny, bounds: view.bounds(display: displayBounds))
     }
 
     private func currentCursor() -> CGPoint {
         cursorProvider()
+    }
+}
+
+private extension HardwareMouseButton {
+    var cgButton: CGMouseButton {
+        switch self {
+        case .left: return .left
+        case .right: return .right
+        case .middle: return .center
+        }
     }
 }

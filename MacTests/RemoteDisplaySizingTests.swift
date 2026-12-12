@@ -166,3 +166,242 @@ final class SessionControlPositionTests: XCTestCase {
         XCTAssertEqual(position.moved(by: .init(width: 20, height: 20), in: small, inset: 28), position)
     }
 }
+
+/// A Mac with one physical display. Nothing here touches a real display.
+@MainActor
+private final class FakePhoneDesktopSystem: PhoneDesktopSystem {
+    static let physical: CGDirectDisplayID = 1
+    static let virtual: CGDirectDisplayID = 77
+
+    var online = [PhoneDesktopTopology.Display(id: physical, sideExtend: false, mirrored: false)]
+    var createSucceeds = true
+    var refusesMirror = false
+    /// macOS makes the mirror master the main display.
+    var mirrorMovesMain = true
+    /// macOS selects the 2x mode.
+    var selectsHiDPI = true
+    var duringSettle: (() -> Void)?
+
+    private(set) var display: CGDirectDisplayID?
+    private(set) var canvas: VirtualCanvasSize?
+    /// What the physical display mirrors.
+    private(set) var master = kCGNullDirectDisplay
+    private(set) var created = 0
+
+    var main: CGDirectDisplayID {
+        master != kCGNullDirectDisplay && mirrorMovesMain ? master : Self.physical
+    }
+
+    func userTakesDisplayBack() { master = kCGNullDirectDisplay }
+
+    func topology() -> PhoneDesktopTopology { .init(online: online, main: main) }
+
+    func createDisplay(_ canvas: VirtualCanvasSize, descriptorMaxPixelsPerAxis: Int) -> CGDirectDisplayID? {
+        guard createSucceeds else { return nil }
+        created += 1
+        display = Self.virtual
+        self.canvas = canvas
+        return Self.virtual
+    }
+
+    func resizeDisplay(_ canvas: VirtualCanvasSize) async -> Bool {
+        guard display != nil else { return false }
+        self.canvas = canvas
+        return true
+    }
+
+    func readback(display id: CGDirectDisplayID, follower: CGDirectDisplayID) -> PhoneDesktopReadback {
+        let shown = id == display ? canvas : nil
+        let scale = selectsHiDPI ? 2 : 1
+        return PhoneDesktopReadback(points: shown?.cgSize ?? .zero,
+                                    pixels: PixelSize(width: (shown?.pointsWide ?? 0) * scale,
+                                                      height: (shown?.pointsHigh ?? 0) * scale),
+                                    main: main, followerMaster: master)
+    }
+
+    func mirror(_ follower: CGDirectDisplayID, of master: CGDirectDisplayID) -> Bool {
+        guard follower == Self.physical, master == kCGNullDirectDisplay || !refusesMirror else { return false }
+        self.master = master
+        return true
+    }
+
+    func releaseDisplay() {
+        display = nil
+        canvas = nil
+    }
+
+    func settle() async {
+        let action = duringSettle
+        duringSettle = nil
+        action?()
+    }
+}
+
+@MainActor
+final class PhoneDesktopLeaseTests: XCTestCase {
+    func testAutomaticCurtainFollowsSuccessfulCaptureUntilSomeoneOverridesIt() {
+        var privacy = PhoneDesktopPrivacy.ready
+        XCTAssertNil(privacy.desktopChanged(active: false))
+        XCTAssertEqual(privacy.desktopChanged(active: true), true)
+        XCTAssertNil(privacy.desktopChanged(active: true))
+        XCTAssertEqual(privacy.desktopChanged(active: false), false)
+        privacy.curtainDismissed()
+        XCTAssertEqual(privacy.desktopChanged(active: true), true)
+        privacy.curtainDismissed()
+        XCTAssertNil(privacy.desktopChanged(active: true))
+        XCTAssertNil(privacy.desktopChanged(active: false))
+        XCTAssertNil(privacy.desktopChanged(active: true))
+    }
+
+    private let portrait = PixelSize(width: 1320, height: 2868)
+    private let landscape = PixelSize(width: 2868, height: 1320)
+    private let phoneCanvas = VirtualCanvasSize(pointsWide: 660, pointsHigh: 1434)
+
+    private func assertMacRestored(_ mac: FakePhoneDesktopSystem, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertNil(mac.display, "the temporary display is gone", file: file, line: line)
+        XCTAssertEqual(mac.master, kCGNullDirectDisplay, "the physical display shows its own desktop", file: file, line: line)
+        XCTAssertEqual(mac.main, FakePhoneDesktopSystem.physical, file: file, line: line)
+    }
+
+    func testOnlyALonePhysicalMainDisplayFollows() {
+        func follower(_ displays: [PhoneDesktopTopology.Display], main: CGDirectDisplayID = 1) -> CGDirectDisplayID? {
+            PhoneDesktopTopology(online: displays, main: main).follower
+        }
+        let builtIn = PhoneDesktopTopology.Display(id: 1, sideExtend: false, mirrored: false)
+        XCTAssertEqual(follower([builtIn]), 1)
+        XCTAssertNil(follower([builtIn, .init(id: 9, sideExtend: true, mirrored: false)]), "a Second Display session")
+        XCTAssertNil(follower([.init(id: 1, sideExtend: false, mirrored: true)]), "an existing mirror")
+        XCTAssertNil(follower([builtIn, .init(id: 2, sideExtend: false, mirrored: false)]), "a second monitor")
+        XCTAssertNil(follower([.init(id: 9, sideExtend: true, mirrored: false)], main: 9))
+        XCTAssertNil(follower([]))
+    }
+
+    func testUnsupportedPanelNeverChangesTheMac() async {
+        for pixels in [PixelSize(width: 0, height: 0), PixelSize(width: Int.max, height: 2880)] {
+            let mac = FakePhoneDesktopSystem()
+            let desktop = await PhoneDesktopLease(system: mac).prepare(panel: pixels)
+            XCTAssertNil(desktop)
+            XCTAssertEqual(mac.created, 0)
+            XCTAssertEqual(mac.master, kCGNullDirectDisplay)
+        }
+    }
+
+    func testMovesTheDesktopToAPhoneShapedHiDPIMainDisplay() async {
+        let mac = FakePhoneDesktopSystem()
+        let lease = PhoneDesktopLease(system: mac)
+        let desktop = await lease.prepare(panel: portrait)
+        XCTAssertEqual(desktop, .init(display: FakePhoneDesktopSystem.virtual, canvas: phoneCanvas))
+        XCTAssertEqual(mac.canvas, phoneCanvas)
+        XCTAssertEqual(mac.master, FakePhoneDesktopSystem.virtual, "the physical display follows the phone desktop")
+        XCTAssertEqual(mac.main, FakePhoneDesktopSystem.virtual)
+    }
+
+    func testLargePanelIsPromotedBeforeTheDesktopMoves() async {
+        let mac = FakePhoneDesktopSystem()
+        let desktop = await PhoneDesktopLease(system: mac).prepare(panel: .init(width: 2064, height: 2752))
+        XCTAssertEqual(desktop?.canvas, VirtualCanvasSize(pointsWide: 1032, pointsHigh: 1376))
+        XCTAssertEqual(mac.canvas, desktop?.canvas)
+        XCTAssertEqual(mac.master, FakePhoneDesktopSystem.virtual)
+    }
+
+    func testRotationResizesTheSameDisplay() async {
+        let mac = FakePhoneDesktopSystem()
+        let lease = PhoneDesktopLease(system: mac)
+        _ = await lease.prepare(panel: portrait)
+        let rotated = await lease.prepare(panel: landscape)
+        XCTAssertEqual(rotated, .init(display: FakePhoneDesktopSystem.virtual,
+                                      canvas: VirtualCanvasSize(pointsWide: 1434, pointsHigh: 660)))
+        XCTAssertEqual(mac.created, 1)
+        XCTAssertEqual(mac.master, FakePhoneDesktopSystem.virtual)
+        let repeated = await lease.prepare(panel: landscape)
+        XCTAssertEqual(repeated, rotated, "a repeated hello changes nothing")
+    }
+
+    func testUnsafeTopologyKeepsTheMacsDisplayForTheSession() async {
+        let mac = FakePhoneDesktopSystem()
+        mac.online.append(.init(id: 9, sideExtend: true, mirrored: false))
+        let lease = PhoneDesktopLease(system: mac)
+        let refused = await lease.prepare(panel: portrait)
+        XCTAssertNil(refused)
+        mac.online.removeLast()
+        let retried = await lease.prepare(panel: portrait)
+        XCTAssertNil(retried, "a failure lasts for the session")
+        XCTAssertEqual(mac.created, 0)
+        assertMacRestored(mac)
+    }
+
+    func testFailuresRestoreTheMac() async {
+        let failures: [(String, (FakePhoneDesktopSystem) -> Void)] = [
+            ("creation", { $0.createSucceeds = false }),
+            ("mirror refused", { $0.refusesMirror = true }),
+            ("not made main", { $0.mirrorMovesMain = false }),
+            ("1x mode", { $0.selectsHiDPI = false }),
+        ]
+        for (name, configure) in failures {
+            let mac = FakePhoneDesktopSystem()
+            configure(mac)
+            let lease = PhoneDesktopLease(system: mac)
+            let desktop = await lease.prepare(panel: portrait)
+            XCTAssertNil(desktop, name)
+            assertMacRestored(mac)
+            mac.createSucceeds = true; mac.refusesMirror = false; mac.mirrorMovesMain = true; mac.selectsHiDPI = true
+            let retried = await lease.prepare(panel: portrait)
+            XCTAssertNil(retried, "\(name): no retry this session")
+        }
+    }
+
+    func testTurningItOffRestoresAndAllowsItAgain() async {
+        let mac = FakePhoneDesktopSystem()
+        let lease = PhoneDesktopLease(system: mac)
+        _ = await lease.prepare(panel: portrait)
+        lease.end()
+        assertMacRestored(mac)
+        XCTAssertNil(lease.desktop)
+        let again = await lease.prepare(panel: portrait)
+        XCTAssertNotNil(again)
+        XCTAssertEqual(mac.created, 2)
+    }
+
+    func testCaptureFailureRestoresForTheSession() async {
+        let mac = FakePhoneDesktopSystem()
+        let lease = PhoneDesktopLease(system: mac)
+        _ = await lease.prepare(panel: portrait)
+        lease.end(failing: "no matching capture")
+        assertMacRestored(mac)
+        let retried = await lease.prepare(panel: portrait)
+        XCTAssertNil(retried)
+    }
+
+    func testSessionEndDuringSetupRestoresAndStaysEnded() async {
+        let mac = FakePhoneDesktopSystem()
+        mac.selectsHiDPI = false   // keeps setup waiting
+        let lease = PhoneDesktopLease(system: mac)
+        mac.duringSettle = { lease.finish() }
+        let desktop = await lease.prepare(panel: portrait)
+        XCTAssertNil(desktop)
+        assertMacRestored(mac)
+        mac.selectsHiDPI = true
+        let later = await lease.prepare(panel: portrait)
+        XCTAssertNil(later)
+        XCTAssertEqual(mac.created, 1)
+    }
+
+    func testAManualChangeAtTheMacIsNeverUndone() async {
+        let mac = FakePhoneDesktopSystem()
+        let lease = PhoneDesktopLease(system: mac)
+        _ = await lease.prepare(panel: portrait)
+        mac.userTakesDisplayBack()
+        let rotated = await lease.prepare(panel: landscape)
+        XCTAssertNil(rotated, "falls back to the Mac's display")
+        assertMacRestored(mac)
+        let again = await lease.prepare(panel: portrait)
+        XCTAssertNil(again)
+        XCTAssertEqual(mac.master, kCGNullDirectDisplay, "the desktop is not taken again")
+    }
+
+    func testOnlyANewReceiverAsksForThePhoneDesktop() throws {
+        func decode(_ json: String) throws -> PhoneInfo { try JSONDecoder().decode(PhoneInfo.self, from: Data(json.utf8)) }
+        XCTAssertNil(try decode(#"{"pixelsWide":1320,"pixelsHigh":2868,"scale":3,"session":"remote","remoteMatchesDisplay":true}"#).phoneDesktop)
+        XCTAssertEqual(try decode(#"{"pixelsWide":1320,"pixelsHigh":2868,"scale":3,"session":"remote","remoteMatchesDisplay":true,"phoneDesktop":true}"#).phoneDesktop, true)
+    }
+}

@@ -141,8 +141,20 @@ struct PhoneHomeSnapshot: Equatable {
         }
     }
 
+    /// A session with the selected Mac. Reachability (`Presence`) is separate:
+    /// a Mac can be online with no session.
+    enum Session: Equatable {
+        case connecting(DesktopConnectionRoute?)
+        case connected(DesktopConnectionRoute?)
+    }
+
     var mac: Mac?
     var ready: Set<Action> = []
+    /// Why each action that is not ready can't run right now, in a few words.
+    var unavailable: [Action: String] = [:]
+    /// Why Trackpad can't run right now, or nil while it can.
+    var trackpadUnavailable: String?
+    var session: Session?
     /// The latest measured session throughput, kept across launches.
     var throughputMbps: Double?
     var usbVerified = false
@@ -205,6 +217,7 @@ private struct PhoneHomePressStyle: ButtonStyle {
 struct PhoneHomeActions {
     var openAlerts: () -> Void = {}
     var addMac: () -> Void = {}
+    var enterPairingCode: () -> Void = {}
     var openSettings: () -> Void = {}
     var selectMac: () -> Void = {}
     var quickConnect: () -> Void = {}
@@ -212,6 +225,12 @@ struct PhoneHomeActions {
     var perform: (PhoneHomeSnapshot.Action) -> Void = { _ in }
     var openRoutes: () -> Void = {}
     var openSupport: () -> Void = {}
+    /// Studio only: one new still picture of the selected Mac.
+    var refreshPreview: () -> Void = {}
+    /// Studio only: the person confirmed turning on screen previews.
+    var turnOnPreviews: () -> Void = {}
+    /// Studio only: transport, latency, throughput, USB and battery.
+    var openDetails: () -> Void = {}
 }
 
 /// The SideExtend home screen: a pure function of the snapshot. `footer`
@@ -300,8 +319,8 @@ struct PhoneHomeDashboard<Footer: View>: View {
             }
         } else {
             VStack(spacing: layout.spacing) {
-                emptyCard
                 footer
+                pairingQRCard
                 rows(height: layout.rowHeight)
             }
         }
@@ -405,16 +424,18 @@ struct PhoneHomeDashboard<Footer: View>: View {
 
     private func rows(height: CGFloat) -> some View {
         VStack(spacing: 8) {
-            PhoneHomeRow(title: "Pair New Mac", identifier: "home-pair-new-mac", height: height, action: actions.addMac) {
-                Image(systemName: "plus")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 28, height: 28)
-                    .background(Circle().fill(LinearGradient(colors: [Color(red: 0.13, green: 0.42, blue: 0.86),
-                                                                       Color(red: 0.07, green: 0.25, blue: 0.58)],
-                                                              startPoint: .top, endPoint: .bottom)))
+            if snapshot.mac != nil {
+                PhoneHomeRow(title: "Pair New Mac", identifier: "home-pair-new-mac", height: height, action: actions.addMac) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(LinearGradient(colors: [Color(red: 0.13, green: 0.42, blue: 0.86),
+                                                                           Color(red: 0.07, green: 0.25, blue: 0.58)],
+                                                                  startPoint: .top, endPoint: .bottom)))
+                }
+                .disabled(!canConnect)
             }
-            .disabled(!canConnect)
             PhoneHomeRow(title: "Support & Diagnostics", identifier: "home-support", height: height, action: actions.openSupport) {
                 Image(systemName: "wrench.and.screwdriver")
                     .font(.system(size: 13, weight: .semibold))
@@ -425,11 +446,10 @@ struct PhoneHomeDashboard<Footer: View>: View {
         }
     }
 
-    private var emptyCard: some View {
+    private var pairingQRCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            PhoneLaptopArt(violetWallpaper: true).frame(width: 84, height: 54)
-            Text("Add your Mac").font(.phone(.title3, weight: .bold)).accessibilityAddTraits(.isHeader)
-            Text("Open SideExtend on your Mac and choose it under Nearby Macs, or scan the pairing QR code from Devices on the Mac.")
+            Text("Pair with your Mac").font(.phone(.headline, weight: .bold)).accessibilityAddTraits(.isHeader)
+            Text("On the same Wi-Fi, open SideExtend → Devices → Pairing code on your Mac.")
                 .font(.phone(.subheadline))
                 .foregroundColor(PhoneHomeStyle.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -443,6 +463,14 @@ struct PhoneHomeDashboard<Footer: View>: View {
             .buttonStyle(PhoneHomePressStyle())
             .disabled(!canConnect)
             .accessibilityIdentifier("home-scan-qr")
+            Button(action: actions.enterPairingCode) {
+                Label("Enter pairing code", systemImage: "keyboard")
+                    .font(.phone(.subheadline, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .disabled(!canConnect)
+            .accessibilityIdentifier("home-enter-pairing-code")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)

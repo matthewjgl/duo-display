@@ -1,9 +1,10 @@
 import Foundation
 import Network
 import Combine
+import OSLog
 
-/// A bounded, explicit first-pairing window. Advertising is not authorization:
-/// PairingExchange still requires matching-code approval on both devices.
+/// Advertises or browses for first-time pairing. PairingExchange requires
+/// matching-code approval on both devices before either trusts the other.
 @MainActor
 final class PairingDiscovery: ObservableObject {
     static let shared = PairingDiscovery()
@@ -12,8 +13,13 @@ final class PairingDiscovery: ObservableObject {
     @Published private(set) var macs: [NWBrowser.Result] = []
     @Published private(set) var status = ""
     @Published private(set) var browserState = "Not searching"
+    enum Advertisement: Equatable {
+        case off, starting, registered, qrOnly, denied, unavailable
+    }
+    @Published private(set) var advertisement: Advertisement = .off
     @Published private(set) var advertiserState = "Pairing is closed"
-    @Published private(set) var isAdvertising = false
+    var isAdvertising: Bool { advertisement == .registered }
+    var registrationBlocked: Bool { advertisement == .denied }
     private var browser: BonjourBrowser?
     private var listener: NWListener?
     private var advertisedName: String?
@@ -21,27 +27,51 @@ final class PairingDiscovery: ObservableObject {
     private var path: NWPathMonitor?
     private var recovery: Task<Void, Never>?
     private var recoveryAttempt = 0
-    /// macOS refused the Bonjour registration (Local Network access is off).
-    @Published private(set) var registrationBlocked = false
     /// The pairing listener's port once it is ready, for the nearby pairing QR code.
     @Published private(set) var listenerPort: UInt16?
-    var onApprovalNeeded: (() -> Void)?
+    @Published private(set) var nearbyInvite: LocalPairingInvite?
+    private var registeredEndpoints: Set<NWEndpoint> = []
+    private var readinessDeadline: Task<Void, Never>?
+    private let log = Logger(subsystem: "com.matthewjgl.duodisplay", category: "NearbyPairing")
 
     @Published private(set) var lastFailure: String?
     @Published private(set) var discoveryFailure: String?
     @Published private(set) var isPairing = false
     private var exchange: PairingExchange?
+    private var retryAction: (() -> Bool)?
     private var window: Task<Void, Never>?
     private var emptyHint: Task<Void, Never>?
     private let hintDelay: TimeInterval
     private let pairingWindow: TimeInterval
+    private let readinessTimeout: TimeInterval
+    private let exchangeTimeout: TimeInterval
+    private let publishService: (NWListener, NWListener.Service) -> Void
+    private let inviteHosts: () -> [String]
+    private let pairingID: () -> String
+    private let makeExchange: (NWConnection, String, Bool) -> PairingExchange
 
     private let watchesPath: Bool
     /// `watchesPath: false` is for tests that must not depend on the host network.
-    init(hintDelay: TimeInterval = 8, pairingWindow: TimeInterval = 60, watchesPath: Bool = true) {
+    init(hintDelay: TimeInterval = 8, pairingWindow: TimeInterval = 60, watchesPath: Bool = true,
+         readinessTimeout: TimeInterval = 10, exchangeTimeout: TimeInterval = 60,
+         publishService: @escaping (NWListener, NWListener.Service) -> Void = { $0.service = $1 },
+         inviteHosts: @escaping () -> [String] = {
+             LocalPairingInvite.hosts(fromCandidates: RemoteAccessClient.localCandidates(port: 0, scope: .nearbyPairing))
+         },
+         pairingID: @escaping () -> String = { PairingApprovalCoordinator.localID },
+         makeExchange: ((NWConnection, String, Bool) -> PairingExchange)? = nil) {
         self.hintDelay = max(0.01, hintDelay)
         self.pairingWindow = max(0.01, min(60, pairingWindow))
         self.watchesPath = watchesPath
+        self.readinessTimeout = max(0.01, readinessTimeout)
+        self.exchangeTimeout = exchangeTimeout
+        self.publishService = publishService
+        self.inviteHosts = inviteHosts
+        self.pairingID = pairingID
+        self.makeExchange = makeExchange ?? { connection, name, initiator in
+            PairingExchange(connection: connection, coordinator: .shared,
+                            ownID: pairingID(), name: name, initiator: initiator)
+        }
     }
 
     var diagnostics: String {
@@ -50,11 +80,18 @@ final class PairingDiscovery: ObservableObject {
 
     /// A deliberate retry replaces even a failed browser. It never resets keys
     /// or interrupts an in-progress pairing exchange or display session.
-    func clearFailure() { lastFailure = nil }
+    func clearFailure() { lastFailure = nil; retryAction = nil }
+
+    /// Repeat the pairing the user just attempted, including a directly dialed QR invite.
+    @discardableResult
+    func retryPairing() -> Bool {
+        guard exchange == nil, lastFailure != nil, let retryAction else { return false }
+        return retryAction()
+    }
     func browse() {
         guard exchange == nil else { return }
         browser?.cancel(); emptyHint?.cancel(); macs = []
-        let browse = BonjourBrowser(type: Self.service, txt: false, watchesPath: watchesPath)
+        let browse = BonjourBrowser(type: Self.service, txt: false, peerToPeer: true, watchesPath: watchesPath)
         browser = browse
         browserState = "Starting"
         status = DiscoveryGuidance.searching
@@ -62,6 +99,7 @@ final class PairingDiscovery: ObservableObject {
             Task { @MainActor in
                 guard let self, let browse, self.browser === browse else { return }
                 self.macs = results.sorted { String(describing: $0.endpoint) < String(describing: $1.endpoint) }
+                guard !self.isPairing, self.lastFailure == nil else { return }
                 if !results.isEmpty {
                     self.status = "Mac available for pairing. Select it and compare the code on both screens."
                 } else if self.browserState == "Ready" { self.status = DiscoveryGuidance.noPairableMac }
@@ -79,20 +117,37 @@ final class PairingDiscovery: ObservableObject {
                     self.emptyHint = Task { [weak self, weak browse] in
                         guard let self else { return }
                         try? await Task.sleep(nanoseconds: UInt64(self.hintDelay * 1_000_000_000))
-                        guard !Task.isCancelled, self.browser === browse, self.macs.isEmpty else { return }
+                        guard !Task.isCancelled, self.browser === browse, self.macs.isEmpty,
+                              !self.isPairing, self.lastFailure == nil else { return }
                         self.status = DiscoveryGuidance.noPairableMac
                     }
                 case .failed(let error), .waiting(let error):
                     self.emptyHint?.cancel()
                     self.browserState = "Unavailable (\(error))"
-                    self.status = DiscoveryGuidance.failure(error, on: .phone)
-                    self.discoveryFailure = self.status
+                    let failure = DiscoveryGuidance.failure(error, on: .phone)
+                    self.discoveryFailure = failure
+                    if !self.isPairing, self.lastFailure == nil { self.status = failure }
                 case .cancelled: self.browserState = "Stopped"
                 default: break
                 }
             }
         }
         browse.start()
+    }
+
+    private static let visibilityKey = "duo.nearbyPairingVisible"
+
+    func restoreNearbyVisibility(name: String, defaults: UserDefaults = .standard) {
+        if defaults.object(forKey: Self.visibilityKey) as? Bool ?? true {
+            if advertisedName != name || !persistent { advertise(name: name, persistent: true) }
+        } else if advertisedName != nil {
+            stop()
+        }
+    }
+
+    func setNearbyVisibility(_ enabled: Bool, name: String, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: Self.visibilityKey)
+        restoreNearbyVisibility(name: name, defaults: defaults)
     }
 
     func advertise(name: String, persistent: Bool = false) {
@@ -103,46 +158,108 @@ final class PairingDiscovery: ObservableObject {
             let filter = PathChangeFilter()
             monitor.pathUpdateHandler = { [weak self] update in
                 guard filter.changed(update) else { return }
-                Task { @MainActor in self?.recover() }
+                Task { @MainActor in self?.recover(afterNetworkChange: true) }
             }
             monitor.start(queue: DispatchQueue(label: "DuoDisplay.pairing-path"))
+        }
+        if !persistent {
+            window = Task { [weak self] in
+                guard let self else { return }
+                try? await Task.sleep(nanoseconds: UInt64(self.pairingWindow * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self.stop()
+                self.status = "Pairing window closed. Choose Pair a phone to open it again."
+            }
         }
         openListener(name: name)
     }
 
-    func recover() {
+    func recover(afterNetworkChange: Bool = false) {
         browser?.recover()
-        guard advertisedName != nil, exchange == nil else { return }
-        registrationBlocked = false
+        guard advertisedName != nil else { return }
+        if afterNetworkChange, isAdvertising, let listener {
+            registeredEndpoints.removeAll()
+            advertisement = .qrOnly
+            advertiserState = "Listening for QR pairing. Renewing Bonjour after a network change."
+            status = "Renewing discovery on this network…"
+            listener.service = nil
+        }
+        if afterNetworkChange { refreshInvite() }
+        guard advertisement != .registered, advertisement != .starting else { return }
         scheduleRecovery()
     }
 
     private func scheduleRecovery() {
-        guard recovery == nil, !registrationBlocked, let name = advertisedName else { return }
-        // Withdraw before the backoff, not immediately before registering its
-        // replacement. Otherwise mDNS can rename the replacement as a collision
-        // and leave the previous name cached as an apparently available Mac.
-        let retired = listener; listener = nil; isAdvertising = false
-        retired?.service = nil; retired?.cancel()
+        guard recovery == nil, let name = advertisedName else { return }
         recoveryAttempt = min(recoveryAttempt + 1, 5)
         recovery = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(1 << (self?.recoveryAttempt ?? 1)) * 1_000_000_000)
             guard !Task.isCancelled, let self, self.advertisedName != nil else { return }
             self.recovery = nil
-            guard self.exchange == nil else { return }
-            self.openListener(name: name)
+            if let listener = self.listener, self.listenerPort != nil {
+                self.registerService(on: listener, name: name)
+            } else {
+                self.openListener(name: name)
+            }
+        }
+    }
+
+    private func retireListener() {
+        readinessDeadline?.cancel(); readinessDeadline = nil
+        let old = listener
+        listener = nil; listenerPort = nil; nearbyInvite = nil; registeredEndpoints.removeAll()
+        old?.service = nil; old?.cancel()
+    }
+
+    private func refreshInvite() {
+        guard let port = listenerPort, let name = advertisedName else { return }
+        let serviceName = registeredEndpoints.compactMap { endpoint -> String? in
+            guard case .service(let service, _, _, _) = endpoint else { return nil }
+            return service
+        }.sorted().first
+        let service = serviceName.flatMap { LocalPairingInvite.NearbyService(name: $0, macID: pairingID()) }
+        let updated = LocalPairingInvite(name: name, port: port, hosts: inviteHosts(), nearbyService: service)
+        if updated != nearbyInvite { nearbyInvite = updated }
+    }
+
+    /// Renew Bonjour separately from TCP so a code on screen stays usable
+    /// across a registration outage or when the Mac regains focus.
+    private func registerService(on listen: NWListener, name: String) {
+        publishService(listen, .init(name: DeviceNameText.truncated(name, maxBytes: 60),
+                                     type: Self.service, domain: Self.domain))
+        advertiserState = "Listening for QR pairing. Registering Bonjour."
+        armReadinessDeadline(for: listen)
+    }
+
+    private func armReadinessDeadline(for listen: NWListener) {
+        readinessDeadline?.cancel()
+        readinessDeadline = Task { [weak self, weak listen] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: UInt64(self.readinessTimeout * 1_000_000_000))
+            guard !Task.isCancelled, let listen, self.listener === listen, !self.isAdvertising else { return }
+            if self.listenerPort != nil {
+                self.advertisement = .qrOnly
+                self.advertiserState = "Listening for QR pairing. Bonjour registration did not complete."
+                self.status = "Automatic discovery is unavailable. Use the pairing QR code while SideExtend retries."
+                listen.service = nil
+            } else {
+                self.retireListener()
+                self.advertisement = .unavailable
+                self.advertiserState = "Pairing listener did not become ready"
+                self.status = "The local pairing listener did not open. SideExtend will retry."
+            }
+            self.scheduleRecovery()
         }
     }
 
     private func openListener(name: String) {
-        registrationBlocked = false
-        let old = listener; listener = nil; old?.service = nil; old?.cancel()
-        window?.cancel(); window = nil; isAdvertising = false; listenerPort = nil
+        retireListener()
+        advertisement = .starting
         do {
             let parameters = NWParameters.tcp
+            parameters.includePeerToPeer = true
             let listen = try NWListener(using: parameters)
             listener = listen
-            listen.service = .init(name: DeviceNameText.truncated(name, maxBytes: 60), type: Self.service, domain: Self.domain)
             advertiserState = "Starting listener"
             status = "Opening pairing on the local network…"
             listen.stateUpdateHandler = { [weak self, weak listen] state in
@@ -151,14 +268,24 @@ final class PairingDiscovery: ObservableObject {
                     switch state {
                     case .ready:
                         self.listenerPort = listen.port?.rawValue
-                        if !self.isAdvertising { self.advertiserState = "Listener ready; registering Bonjour" }
+                        self.refreshInvite()
+                        self.registerService(on: listen, name: name)
                     case .waiting(let error), .failed(let error):
-                        self.isAdvertising = false
+                        self.retireListener()
+                        self.advertisement = DiscoveryGuidance.isPolicyDenied(error) ? .denied : .unavailable
                         self.advertiserState = "Unavailable (\(error))"
                         self.status = DiscoveryGuidance.failure(error, on: .mac)
-                        self.registrationBlocked = DiscoveryGuidance.isPolicyDenied(error)
-                        if !DiscoveryGuidance.isPolicyDenied(error) { self.scheduleRecovery() }
-                    case .cancelled: self.isAdvertising = false; self.listenerPort = nil
+                        if self.registrationBlocked {
+                            self.recovery?.cancel(); self.recovery = nil
+                        } else {
+                            self.scheduleRecovery()
+                        }
+                    case .cancelled:
+                        self.retireListener()
+                        self.advertisement = .unavailable
+                        self.advertiserState = "Pairing listener stopped"
+                        self.status = "The local pairing listener stopped. SideExtend will retry."
+                        self.scheduleRecovery()
                     default: break
                     }
                 }
@@ -167,26 +294,25 @@ final class PairingDiscovery: ObservableObject {
                 Task { @MainActor in
                     guard let self, let listen, self.listener === listen else { return }
                     switch change {
-                    case .add:
-                        self.isAdvertising = true
+                    case .add(let endpoint):
+                        guard listen.service != nil else { return }
+                        self.registeredEndpoints.insert(endpoint)
+                        self.refreshInvite()
+                        self.readinessDeadline?.cancel()
+                        self.advertisement = .registered
                         self.advertiserState = "Bonjour registered"
                         self.recoveryAttempt = 0; self.recovery?.cancel(); self.recovery = nil
                         self.status = self.persistent
                             ? "Ready for pairing. Select this Mac on the iPhone, then approve matching codes on both screens."
                             : "Ready for pairing for 60 seconds. On the iPhone, tap Find Macs, then compare the code on both screens."
-                        self.window?.cancel()
-                        guard !self.persistent else { return }
-                        self.window = Task { [weak self] in
-                            guard let self else { return }
-                            try? await Task.sleep(nanoseconds: UInt64(self.pairingWindow * 1_000_000_000))
-                            guard !Task.isCancelled, self.listener === listen else { return }
-                            self.stop()
-                            self.status = "Pairing window closed. Choose Pair a phone to open it again."
-                        }
-                    case .remove:
-                        self.isAdvertising = false
-                        self.advertiserState = "Bonjour registration removed"
+                    case .remove(let endpoint):
+                        guard self.registeredEndpoints.remove(endpoint) != nil,
+                              self.registeredEndpoints.isEmpty else { return }
+                        self.advertisement = .qrOnly
+                        self.refreshInvite()
+                        self.advertiserState = "Listening for QR pairing. Bonjour registration removed."
                         self.status = "Pairing advertisement lost. Restoring discovery…"
+                        listen.service = nil
                         self.scheduleRecovery()
                     @unknown default: break
                     }
@@ -195,96 +321,141 @@ final class PairingDiscovery: ObservableObject {
             listen.newConnectionHandler = { [weak self, weak listen] connection in
                 Task { @MainActor in
                     guard let self, let listen, self.listener === listen, self.exchange == nil else { connection.cancel(); return }
+                    self.log.notice("Incoming nearby pairing connection accepted")
                     self.start(connection, name: name, initiator: false)
                 }
             }
             listen.start(queue: .main)
-            // Registration can fail without ever becoming ready; never leave a
-            // silent, indefinitely starting listener or claim it is discoverable.
-            window = Task { [weak self, weak listen] in
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                guard !Task.isCancelled, let self, let listen, self.listener === listen, !self.isAdvertising, !self.registrationBlocked else { return }
-                self.listener?.cancel(); self.listener = nil
-                self.advertiserState = "Registration did not complete"
-                self.status = "Pairing registration did not complete. Retrying; check Local Network access and network isolation if this persists."
-                self.scheduleRecovery()
-            }
+            armReadinessDeadline(for: listen)
         } catch {
+            advertisement = .unavailable
             advertiserState = "Listener creation failed"
             status = "Could not open local pairing. The cause is not confirmed; retrying."
             scheduleRecovery()
         }
     }
 
-    private var pairedAction: ((String) -> Void)?
-    /// Further addresses from a nearby pairing QR code, tried in turn when one is unreachable.
-    private var fallbackHosts: [String] = []
-    private var fallbackPort: NWEndpoint.Port?
-    private var fallbackName = ""
+    private var pairedAction: ((String, String?) -> Void)?
+    /// Further routes from this QR, tried in turn before a pairing exchange begins.
+    private var fallbackEndpoints: [NWEndpoint] = []
+    /// Set when an address of the current QR attempt refused the pairing port.
+    private var refusedPairingPort = false
+    private var failedAddressAttempts = 0
+
+    private func resetAddressAttempts() { refusedPairingPort = false; failedAddressAttempts = 0 }
 
     @discardableResult
-    func pair(with mac: NWBrowser.Result, name: String, onPaired: ((String) -> Void)? = nil) -> Bool {
+    func pair(with mac: NWBrowser.Result, name: String, onPaired: ((String, String?) -> Void)? = nil) -> Bool {
         guard exchange == nil else { return false }
         guard macs.contains(mac) else {
+            retryAction = nil
             lastFailure = "This pairing advertisement expired. Refresh Macs and try again."; status = lastFailure!; return false
         }
         lastFailure = nil
+        retryAction = { [weak self] in self?.pair(with: mac, name: name, onPaired: onPaired) ?? false }
         pairedAction = onPaired
-        fallbackHosts = []
+        fallbackEndpoints = []; resetAddressAttempts()
         emptyHint?.cancel()
-        start(NWConnection(to: mac.endpoint, using: .tcp), name: name, initiator: true)
+        startNearby(mac.endpoint, name: name)
         return true
     }
 
-    /// Pairs with a Mac from its nearby pairing QR code, dialing its address
-    /// directly instead of waiting for a Bonjour advertisement.
+    /// Use the Mac's live Bonjour port when available, including peer-to-peer Wi-Fi.
+    /// Numeric addresses let previous QR codes and QR-only networks keep working.
     @discardableResult
     func pair(invite: LocalPairingInvite, name: String, localAddresses: [String],
-              onPaired: ((String) -> Void)? = nil) -> Bool {
+              onPaired: ((String, String?) -> Void)? = nil) -> Bool {
         guard exchange == nil, let port = NWEndpoint.Port(rawValue: invite.port) else { return false }
         lastFailure = nil
+        retryAction = { [weak self] in
+            self?.pair(invite: invite, name: name, localAddresses: localAddresses, onPaired: onPaired) ?? false
+        }
         pairedAction = onPaired
         emptyHint?.cancel()
         let first = invite.preferredHost(localAddresses: localAddresses)
-        fallbackHosts = invite.hosts.filter { $0 != first }
-        fallbackPort = port; fallbackName = name
-        start(NWConnection(to: .hostPort(host: .init(first), port: port), using: .tcp), name: name, initiator: true)
+        let direct = ([first] + invite.hosts.filter { $0 != first }).map {
+            NWEndpoint.hostPort(host: .init($0), port: port)
+        }
+        if let service = invite.nearbyService {
+            fallbackEndpoints = direct
+            resetAddressAttempts()
+            startNearby(.service(name: service.name, type: Self.service, domain: Self.domain, interface: nil),
+                        name: name, expectedPeerID: service.macID)
+        } else {
+            fallbackEndpoints = Array(direct.dropFirst())
+            resetAddressAttempts()
+            startNearby(direct[0], name: name)
+        }
         return true
     }
 
-    private func start(_ connection: NWConnection, name: String, initiator: Bool) {
-        let exchange = PairingExchange(connection: connection, coordinator: .shared,
-            ownID: PairingApprovalCoordinator.localID, name: name, initiator: initiator)
+    private func startNearby(_ endpoint: NWEndpoint, name: String, expectedPeerID: String? = nil) {
+        let parameters = NWParameters.tcp
+        if case .service = endpoint { parameters.includePeerToPeer = true }
+        start(NWConnection(to: endpoint, using: parameters), name: name, initiator: true, expectedPeerID: expectedPeerID)
+    }
+
+    private func start(_ connection: NWConnection, name: String, initiator: Bool, expectedPeerID: String? = nil) {
+        let exchange = makeExchange(connection, name, initiator)
         self.exchange = exchange; isPairing = true
-        exchange.onPrompt = { [weak self] in self?.onApprovalNeeded?() }
-        status = "Connecting for pairing…"
-        exchange.onComplete = { [weak self] peer, _ in
-            self?.fallbackHosts = []
-            let action = self?.pairedAction; self?.pairedAction = nil
-            self?.status = "Paired securely."
-            self?.exchange?.cancel(); self?.exchange = nil; self?.isPairing = false
-            if self?.persistent == true { self?.recover() }
-            action?(peer)
+        var contactedHost: String?
+        exchange.onPrompt = { [weak self] in
+            contactedHost = Self.numericHost(connection.currentPath?.remoteEndpoint) ?? Self.numericHost(connection.endpoint)
+            self?.status = "Compare the code and approve on both devices."
+            self?.log.notice("Nearby pairing is pending explicit approval")
+        }
+        status = initiator ? "Contacting your Mac…" : "Checking the iPhone’s pairing request…"
+        exchange.onComplete = { [weak self, weak exchange] peer, _ in
+            guard let self, let exchange, self.exchange === exchange else { return }
+            self.fallbackEndpoints = []; self.resetAddressAttempts()
+            let action = self.pairedAction; self.pairedAction = nil
+            self.retryAction = nil
+            self.status = "Paired securely."
+            self.exchange = nil; self.isPairing = false; exchange.cancel()
+            if self.persistent { self.recover() }
+            action?(peer, contactedHost)
         }
         exchange.onFailure = { [weak self, weak exchange] error in
-            if let self, exchange?.reachedPeer == false, let port = self.fallbackPort, !self.fallbackHosts.isEmpty {
-                let host = self.fallbackHosts.removeFirst()
+            guard let self, let exchange, self.exchange === exchange else { return }
+            let cause = error as? PairingExchange.ExchangeError
+            let beforeConnecting = !exchange.reachedPeer && cause != .localNetworkDenied
+            if !exchange.reachedPeer {
+                self.failedAddressAttempts += 1
+                if cause == .pairingPortClosed { self.refusedPairingPort = true }
+                self.log.notice("Nearby pairing address attempt \(self.failedAddressAttempts, privacy: .public) failed before connecting: \(cause.map { "\($0)" } ?? "network", privacy: .public)")
+            }
+            if beforeConnecting, !self.fallbackEndpoints.isEmpty {
+                let endpoint = self.fallbackEndpoints.removeFirst()
                 self.exchange = nil
-                self.start(NWConnection(to: .hostPort(host: .init(host), port: port), using: .tcp), name: self.fallbackName, initiator: true)
+                self.startNearby(endpoint, name: name, expectedPeerID: expectedPeerID)
                 return
             }
-            self?.fallbackHosts = []
-            self?.status = error.localizedDescription
-            self?.lastFailure = self?.status
-            self?.exchange = nil; self?.pairedAction = nil; self?.isPairing = false
-            if self?.persistent == true { self?.recover() }
+            // A refused port is the actionable result when no other address connected.
+            let reported = beforeConnecting && self.refusedPairingPort ? PairingExchange.ExchangeError.pairingPortClosed : error
+            self.fallbackEndpoints = []; self.resetAddressAttempts()
+            self.status = reported.localizedDescription
+            self.lastFailure = self.status
+            self.exchange = nil; self.pairedAction = nil; self.isPairing = false
+            if self.persistent { self.recover() }
         }
-        exchange.start()
+        let connectionTimeout: TimeInterval = fallbackEndpoints.isEmpty ? 10 : 4
+        exchange.start(timeout: exchangeTimeout, nearby: initiator, expectedNearbyPeerID: expectedPeerID,
+                       connectionTimeout: connectionTimeout)
+    }
+
+    private static func numericHost(_ endpoint: NWEndpoint?) -> String? {
+        guard case .hostPort(let host, _)? = endpoint else { return nil }
+        switch host {
+        case .ipv4(let address): return address.debugDescription
+        case .ipv6(let address): return address.debugDescription
+        case .name(let name, _) where IPv4Address(name) != nil || IPv6Address(name) != nil: return name
+        default: return nil
+        }
     }
 
     func cancelPairing() {
-        fallbackHosts = []; pairedAction = nil; exchange?.cancel(); exchange = nil; isPairing = false
-        status = "Pairing cancelled."; lastFailure = nil
+        fallbackEndpoints = []; resetAddressAttempts(); pairedAction = nil; exchange?.cancel(); exchange = nil; isPairing = false
+        status = "Pairing cancelled."; clearFailure()
     }
 
     func stop() {
@@ -294,9 +465,13 @@ final class PairingDiscovery: ObservableObject {
         path?.cancel(); path = nil
         window?.cancel(); window = nil
         emptyHint?.cancel(); emptyHint = nil
-        listener?.service = nil; listener?.cancel(); listener = nil; isAdvertising = false; listenerPort = nil
+        retireListener()
+        advertisement = .off
         advertiserState = "Pairing is closed"
         browser?.cancel(); browser = nil; macs = []; browserState = "Not searching"
+        fallbackEndpoints = []; resetAddressAttempts()
+        exchange?.onFailure = nil; exchange?.onComplete = nil
         exchange?.cancel(); exchange = nil
+        clearFailure(); status = "Pairing is closed."
     }
 }

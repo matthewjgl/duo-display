@@ -21,7 +21,19 @@ final class RemoteAccessClient: ObservableObject {
         case connecting(String, Stage)
         case connected(String)
         case reconnecting(String)
-        case failed(String)
+        case failed(String, wifiCode: WiFiSupportCode? = nil)
+    }
+
+    enum WiFiSupportCode: String {
+        case macNotFound = "WIFI-01"
+        case macNotVerified = "WIFI-02"
+        case requestUnanswered = "WIFI-03"
+        case streamDidNotStart = "WIFI-04"
+        case closedDuringSetup = "WIFI-05"
+        case requestRejected = "WIFI-06"
+        case phoneSetupFailed = "WIFI-07"
+        case macAsleep = "WIFI-08"
+        case connectionLost = "WIFI-09"
     }
     var isConnecting: Bool {
         switch phase {
@@ -33,7 +45,10 @@ final class RemoteAccessClient: ObservableObject {
     var isPairing: Bool { pairSession != nil || link != nil }
 
     func clearFailure() {
-        if case .failed = phase { phase = .idle }
+        if case .failed = phase {
+            failedWiFiMacID = nil
+            phase = .idle
+        }
     }
 
     enum Stage: String, Equatable { case local = "Checking your Mac on Wi-Fi…", relay = "Contacting the relay service…", request = "Asking the Mac…", stream = "Starting the secure stream…" }
@@ -68,7 +83,7 @@ final class RemoteAccessClient: ObservableObject {
         var noRouteDelay: TimeInterval = 2
         /// Direct-path candidates offered to the Mac (tests can disable them).
         var candidates: (UInt16) -> [String] = { RemoteAccessClient.localCandidates(port: $0) }
-        var tailscaleCandidates: (UInt16) -> [String] = { RemoteAccessClient.localCandidates(port: $0, tailscaleOnly: true) }
+        var tailscaleCandidates: (UInt16) -> [String] = { RemoteAccessClient.localCandidates(port: $0, scope: .tailscale) }
         /// Re-arms of an unmatched relay leg before giving up (exponential backoff).
         var maxRelayRearms = 8
         var relayLegTimeout: TimeInterval = 30
@@ -86,7 +101,11 @@ final class RemoteAccessClient: ObservableObject {
     @Published private(set) var activeMacID: String?
     var activeMode: RemoteAccess.Mode? { attempt?.mode }
     var activeRoute: DesktopConnectionRoute? { attempt?.route }
+    var isRecoveringConnection: Bool { attempt?.recoveryDeadline != nil }
+    var waitingForMacWake: Bool { attempt?.wakeNotice == true }
+    private(set) var failedWiFiMacID: String?
     @Published private(set) var pairingStatus: String?
+    @Published private(set) var wifiDiagnostic = "Wi-Fi / LAN: no connection attempt yet"
     /// Relay per paired Mac (each QR carries its Mac's relay); never one global value.
     @Published private(set) var servers: [String: String] = [:]
     @Published private(set) var availability: [String: Availability] = [:]
@@ -99,6 +118,11 @@ final class RemoteAccessClient: ObservableObject {
     /// Battery and link from the Mac's last LAN status reply.
     @Published private(set) var macStatus: [String: MacStatusReport] = [:]
     @Published private var cableStatus: [String: Availability] = [:]
+    /// Whether each Mac's last relay probe said it answers `preview` requests.
+    private(set) var relayPreviewSupport: [String: Bool] = [:]
+    /// Macs with a relayed screen-preview request in flight. The request owns
+    /// the phone's relay mailbox until it ends.
+    private var relayedPreviews: Set<String> = []
     static let serversKey = "duo.remote.servers.v1"
 
     private let deps: Dependencies
@@ -111,17 +135,27 @@ final class RemoteAccessClient: ObservableObject {
     private var cableListener: NWListener?
     private var cableConnections: [NWConnection] = []
     private var cableExpiry: [String: Task<Void, Never>] = [:]
+    private static let quickConnectAttemptTimeout: TimeInterval = 8
 
     /// Everything one connect attempt owns; torn down exactly once.
     private final class Attempt {
         let id = UUID(), macID: String, name: String, nonce: Data, keys: RemoteAccess.Keys
         let mode: RemoteAccess.Mode
         let route: DesktopConnectionRoute?
+        let requireTailscale: Bool
+        /// Remaining routes for an automatic connection request.
+        /// Nil means this attempt was started for a single route.
+        let fallbackRoutes: [DesktopConnectionRoute]?
         var supportProbe: Data?
-        var extensionConfirmed = false
+        var remoteModeConfirmed = false
         var mailbox: RemoteMailbox?
         var splice: RemoteSplice?
         var listenerPort: NWEndpoint.Port?
+        var tailnetHost: String?
+        var localEndpoint: NWEndpoint?
+        var wifiStreamOnControl = false
+        var recoveryDeadline: TimeInterval?
+        var wakeNotice = false
         var registered = false, sent = false, accepted = false
         var noRoute = 0
         var mailboxRetries = 0
@@ -131,12 +165,17 @@ final class RemoteAccessClient: ObservableObject {
         var tasks: [Task<Void, Never>] = []
         var ended = false
         var local = false
+        var requiresTailscale: Bool { requireTailscale && !local }
+        var waitsForFirstFrame: Bool { mode != .trackpad && (fallbackRoutes != nil || (route == .wifi && mode == .desktop)) }
         var triedLocal = false
         var canFallBackToDirect = false
-        init(macID: String, name: String, nonce: Data, keys: RemoteAccess.Keys, mode: RemoteAccess.Mode, route: DesktopConnectionRoute?) {
+        init(macID: String, name: String, nonce: Data, keys: RemoteAccess.Keys, mode: RemoteAccess.Mode,
+             route: DesktopConnectionRoute?, requireTailscale: Bool, fallbackRoutes: [DesktopConnectionRoute]?) {
             self.macID = macID; self.name = name; self.nonce = nonce; self.keys = keys
             self.mode = mode
             self.route = route
+            self.requireTailscale = requireTailscale
+            self.fallbackRoutes = fallbackRoutes
         }
         func tearDown() {
             guard !ended else { return }
@@ -174,7 +213,7 @@ final class RemoteAccessClient: ObservableObject {
     func refreshAvailability() {
         guard attempt == nil, link == nil, pairSession == nil else { return }
         let trusted = deps.trusted()
-        let nearby = trusted.rememberedPeers.map(\.id).filter { trusted.result(for: $0) != nil }
+        let nearby = trusted.rememberedPeers.map(\.id).filter { trusted.hasLocalEndpoint(for: $0) }
         let remote = remoteMacIDs
         widgetChecks = widgetChecks.filter { remote.contains($0.key) || nearby.contains($0.key) }
         for id in Array(availabilityChecks.keys) where !remote.contains(id) { finishAvailabilityCheck(id) }
@@ -188,7 +227,7 @@ final class RemoteAccessClient: ObservableObject {
             if localAvailability[id] == nil { localAvailability[id] = .checking }
             let generation = availabilityGeneration
             localChecks[id] = Task { [weak self] in
-                let response = await trusted.requestRemoteControl(from: id, wifiOnly: true)
+                let response = await trusted.localControlStatus(for: id)
                 guard let self, !Task.isCancelled, self.availabilityGeneration == generation, self.attempt == nil else { return }
                 self.localChecks[id] = nil
                 if let relay = response?.relay { self.remember(server: relay, for: id) }
@@ -199,9 +238,144 @@ final class RemoteAccessClient: ObservableObject {
                 self.widgetChecks[id, default: [:]][.wifi] = .init(ready: response != nil && response?.error == nil, at: .now)
             }
         }
-        for id in remote where availabilityChecks[id] == nil {
+        for id in remote where availabilityChecks[id] == nil && !relayedPreviews.contains(id) {
             guard let key = deps.key(id), let relay = server(for: id) else { continue }
             checkAvailability(id, server: relay, key: key)
+        }
+    }
+
+    /// Whether a screen preview can travel over Away from Home: a relay is
+    /// set up for this Mac and the person hasn't limited Away from Home to Tailscale.
+    func canRelayPreview(for macID: String) -> Bool {
+        server(for: macID) != nil && deps.key(macID) != nil && !deps.defaults.bool(forKey: RemoteAccess.requireTailscaleKey)
+    }
+
+    /// Captures one still over a paired connection. A failed transport can
+    /// fall back to another route. A refusal from the Mac ends the request.
+    func requestScreenSnapshot(for macID: String) async throws -> MacWidgetSnapshot {
+        let trusted = deps.trusted()
+        let canRelay = canRelayPreview(for: macID)
+        let deadline = ProcessInfo.processInfo.systemUptime + (canRelay ? 1 : 2)
+        while !trusted.hasLocalEndpoint(for: macID), ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+
+        func local() async throws -> MacWidgetSnapshot {
+            Log.info("preview refresh: asking the Mac over Wi-Fi / LAN")
+            return try await trusted.requestWidgetSnapshot(from: macID)
+        }
+        func relay() async throws -> MacWidgetSnapshot {
+            Log.info("preview refresh: asking the Mac over Away from Home")
+            return try await requestRelayedScreenSnapshot(for: macID)
+        }
+
+        if canRelay, trusted.result(for: macID) == nil, localAvailability[macID] != .local {
+            do { return try await relay() }
+            catch let remoteFailure as MacWidgetSnapshot.Failure
+                where (remoteFailure.isTransportFailure || remoteFailure.kind == .unsupported)
+                    && trusted.hasLocalEndpoint(for: macID) {
+                do { return try await local() }
+                catch let localFailure as MacWidgetSnapshot.Failure where localFailure.isTransportFailure {
+                    throw remoteFailure
+                }
+            }
+        }
+        do { return try await local() }
+        catch let failure as MacWidgetSnapshot.Failure where failure.isTransportFailure {
+            if canRelay { return try await relay() }
+            if server(for: macID) != nil, deps.defaults.bool(forKey: RemoteAccess.requireTailscaleKey) {
+                throw MacWidgetSnapshot.Failure(
+                    "Screen previews need Wi-Fi / LAN when Require Tailscale for Away from Home is on.", kind: .unreachable)
+            }
+            throw failure
+        }
+    }
+
+    /// Joins a loopback connection to this phone's paired listener on the Mac.
+    /// The exchange uses the usual TLS-PSK `widgetSnapshotV1` request, so the relay only carries
+    /// ciphertext. The request is a sealed signal on the existing mailbox.
+    private func requestRelayedScreenSnapshot(for macID: String) async throws -> MacWidgetSnapshot {
+        let unreachable = MacWidgetSnapshot.Failure(
+            "Your Mac didn’t answer over Remote Access. Check that it’s awake, SideExtend is open and Remote Control is on.",
+            kind: .unreachable)
+        let unsupported = MacWidgetSnapshot.Failure(
+            "Update SideExtend on your Mac to refresh the screen preview over Remote Access.", kind: .unsupported)
+        guard canRelayPreview(for: macID), let server = server(for: macID), let key = deps.key(macID) else { throw unreachable }
+        guard attempt == nil, link == nil, pairSession == nil, !relayedPreviews.contains(macID) else {
+            throw MacWidgetSnapshot.Failure("SideExtend is busy connecting. Try again in a moment.", kind: .changed)
+        }
+        relayedPreviews.insert(macID)
+        finishAvailabilityCheck(macID)
+        let keys = RemoteAccess.Keys(pairingKey: key)
+        let me = ownID, nonce = RemoteSignal.freshNonce()
+        let probe = relayPreviewSupport[macID] == true ? nil : RemoteSignal.freshNonce()
+        let box = RemoteMailbox(server: server, route: keys.phoneRoute)
+        var splice: RemoteSplice?
+        var port: RemoteLoopbackPort?
+        defer {
+            box.cancel(); splice?.cancel(); port?.cancel()
+            relayedPreviews.remove(macID)
+        }
+
+        // 1. Ask the Mac, on the sealed mailbox, to join a relay leg to its listener.
+        let answer = OneShot<Result<Void, MacWidgetSnapshot.Failure>>()
+        var replay = RemoteReplayGuard()
+        let send: (RemoteSignal.Kind, Data) -> Void = { [weak box] kind, nonce in
+            let request = RemoteSignal(kind: kind, from: me, to: macID, nonce: nonce, timestamp: Date().timeIntervalSince1970)
+            if let sealed = try? request.seal(keys: keys, route: keys.macRoute) { box?.send(to: keys.macRoute, sealed) }
+        }
+        box.onRegistered = {
+            if let probe { send(.probe, probe) }
+            else { send(.preview, nonce) }
+        }
+        box.onMessage = { [weak self] payload in
+            guard let reply = try? RemoteSignal.open(payload, keys: keys, route: keys.phoneRoute, expectFrom: macID,
+                                                     expectTo: me, replay: &replay) else { return }
+            if let probe, reply.replyTo == probe, reply.kind == .probeOK {
+                let supported = reply.supportsPreview == true
+                self?.relayPreviewSupport[macID] = supported
+                if supported { send(.preview, nonce) }
+                else { answer.resolve(.failure(unsupported)) }
+                return
+            }
+            guard reply.replyTo == nonce || (probe != nil && reply.replyTo == probe && reply.kind == .declined) else { return }
+            switch reply.kind {
+            case .accepted: answer.resolve(.success(()))
+            case .declined: answer.resolve(.failure(.init(reply.reason ?? unreachable.message)))
+            default: break
+            }
+        }
+        box.onNoRoute = { route in if route == keys.macRoute { answer.resolve(.failure(unreachable)) } }
+        box.onState = { state in
+            switch state {
+            case .waiting, .failed:
+                answer.resolve(.failure(.init("The relay is unreachable. Check your internet connection and try again.",
+                                              kind: .unreachable)))
+            default: break
+            }
+        }
+        let accepted = try await answer.wait(timeout: 8, start: { box.start() }) {
+            .failure(.init("Your Mac didn’t answer in time. Keep SideExtend open on your Mac and try again.", kind: .timedOut))
+        }
+        try accepted.get()
+        try Task.checkCancellation()
+
+        // 2. A loopback port for the TLS client; its one connection rides the relay.
+        let ready = OneShot<NWEndpoint.Port?>()
+        let tag = keys.relayTag(nonce: nonce)
+        let relayLegTimeout = deps.relayLegTimeout
+        port = try RemoteLoopbackPort(onConnection: { connection in
+            Task { @MainActor in
+                guard splice == nil else { connection.cancel(); return }
+                splice = RemoteSplice.relay(server: server, tag: tag, role: .phone, local: connection,
+                                            timeout: relayLegTimeout)
+            }
+        }, onReady: { ready.resolve($0) })
+        guard let local = try await ready.wait(timeout: 2, start: {}, otherwise: { nil }) else { throw unreachable }
+        do {
+            return try await deps.trusted().requestWidgetSnapshot(from: macID, endpoint: .hostPort(host: "127.0.0.1", port: local))
+        } catch let failure as MacWidgetSnapshot.Failure where failure.kind == .unreachable {
+            throw unreachable
         }
     }
 
@@ -242,7 +416,9 @@ final class RemoteAccessClient: ObservableObject {
                                                          expectFrom: id, expectTo: me, replay: &replay),
                   response.replyTo == nonce else { return }
             switch response.kind {
-            case .probeOK: finish(response.reason.map(Availability.unavailable) ?? .online)
+            case .probeOK:
+                self.relayPreviewSupport[id] = response.supportsPreview == true
+                finish(response.reason.map(Availability.unavailable) ?? .online)
             case .declined: finish(.unavailable(response.reason ?? "Remote Control unavailable"))
             default: break
             }
@@ -351,12 +527,32 @@ final class RemoteAccessClient: ObservableObject {
 
     func connect(macID: String, name: String, receiver: StreamReceiver, mode: RemoteAccess.Mode = .desktop,
                  route: DesktopConnectionRoute? = nil) {
-        guard mode != .trackpad || route == .wifi else { return }
+        startConnection(macID: macID, name: name, receiver: receiver, mode: mode, route: route, fallbackRoutes: nil)
+    }
+
+    func connectQuickly(macID: String, name: String, receiver: StreamReceiver,
+                        startingWith route: DesktopConnectionRoute, tryWiFiAfterUSB: Bool = true) {
+        var remaining: [DesktopConnectionRoute] = []
+        if route == .usb && tryWiFiAfterUSB { remaining.append(.wifi) }
+        if route != .awayFromHome && server(for: macID) != nil { remaining.append(.awayFromHome) }
+        startConnection(macID: macID, name: name, receiver: receiver, mode: .desktop, route: route, fallbackRoutes: remaining)
+    }
+
+    func connectTrackpad(macID: String, name: String, receiver: StreamReceiver) {
+        let fallback: [DesktopConnectionRoute]? = server(for: macID) == nil ? nil : [.awayFromHome]
+        startConnection(macID: macID, name: name, receiver: receiver, mode: .trackpad, route: .wifi, fallbackRoutes: fallback)
+    }
+
+    private func startConnection(macID: String, name: String, receiver: StreamReceiver, mode: RemoteAccess.Mode,
+                                 route: DesktopConnectionRoute?, fallbackRoutes: [DesktopConnectionRoute]?) {
+        guard mode != .trackpad || route == .wifi || route == .awayFromHome else { return }
+        failedWiFiMacID = nil
         stopAvailabilityChecks()
         cancelPairing()
         if attempt != nil { end(restoreLocal: false) }
         let trusted = deps.trusted()
-        let nearby = trusted.result(for: macID) != nil
+        let service = trusted.result(for: macID)?.endpoint
+        let nearby = service != nil
         guard let key = deps.key(macID) else { phase = .failed("This Mac is no longer paired. Pair again with its QR code."); return }
         switch route {
         case .wifi, .usb: break
@@ -366,15 +562,17 @@ final class RemoteAccessClient: ObservableObject {
             guard (nearby && mode == .desktop) || server(for: macID) != nil else { phase = .failed("Find this Mac on the same Wi-Fi or set up Away from Home on your Mac."); return }
         }
         self.receiver = receiver
-        let a = newAttempt(macID: macID, name: name, key: key, mode: mode, route: route)
-        if route == .wifi || route == .usb {
+        let requireTailscale = (route == nil || route == .awayFromHome) && deps.defaults.bool(forKey: RemoteAccess.requireTailscaleKey)
+        let a = newAttempt(macID: macID, name: name, key: key, mode: mode, route: route,
+                           requireTailscale: requireTailscale, fallbackRoutes: fallbackRoutes)
+        if route == .wifi {
             a.local = true
-            if route == .wifi && !nearby {
-                discoverWiFiMac(for: a, receiver: receiver, key: key)
-            } else {
-                if route == .usb { startCableAvailability() }
-                beginStreamAttempt(a, receiver: receiver, key: key)
-            }
+            discoverWiFiMac(for: a, receiver: receiver, key: key)
+        } else if route == .usb {
+            a.local = true
+            receiver.releaseCable()   // the user chose the cable again
+            startCableAvailability()
+            beginStreamAttempt(a, receiver: receiver, key: key)
         } else if route == nil && nearby && mode == .desktop {
             a.triedLocal = true
             phase = .connecting(name, .local)
@@ -393,34 +591,70 @@ final class RemoteAccessClient: ObservableObject {
     private func discoverWiFiMac(for a: Attempt, receiver: StreamReceiver, key: SymmetricKey) {
         let trusted = deps.trusted()
         phase = .connecting(a.name, .local)
-        trusted.retryBrowse(receiver: receiver)
-        let deadline = ProcessInfo.processInfo.systemUptime + deps.wifiDiscoveryTimeout
+        wifiDiagnostic = a.recoveryDeadline == nil
+            ? "Wi-Fi / LAN: looking for an authenticated local endpoint"
+            : "Wi-Fi / LAN: finding the Mac again after the stream was lost"
+        let deadline = a.recoveryDeadline ?? ProcessInfo.processInfo.systemUptime + deps.wifiDiscoveryTimeout
         a.tasks.append(Task { [weak self, weak a] in
             guard let self, let a else { return }
-            while self.isCurrent(a), !Task.isCancelled {
-                if trusted.result(for: a.macID) != nil {
-                    self.beginStreamAttempt(a, receiver: receiver, key: key)
-                    return
+            var nextProbe: [NWEndpoint: TimeInterval] = [:]
+            var restartedBrowse = false
+            while self.isCurrent(a), !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline {
+                let now = ProcessInfo.processInfo.systemUptime
+                let candidates = trusted.wifiControlEndpoints(for: a.macID).filter { (nextProbe[$0] ?? 0) <= now }
+                if !candidates.isEmpty {
+                    self.wifiDiagnostic = "Wi-Fi / LAN candidates: " + candidates.map(\.debugDescription).joined(separator: ", ")
+                    let verified = await trusted.verifiedWiFiEndpoint(for: a.macID, candidates: candidates, before: deadline)
+                    guard self.isCurrent(a), !Task.isCancelled else { return }
+                    if let verified {
+                        self.wifiDiagnostic += "\nVerified endpoint: \(verified.resolved.debugDescription)"
+                        a.localEndpoint = verified.candidate
+                        a.wifiStreamOnControl = verified.streamOnControl
+                        self.beginStreamAttempt(a, receiver: receiver, key: key)
+                        return
+                    }
+                    // A saved endpoint can become reachable again without
+                    // any Bonjour change. Give a cold Wi-Fi link time to settle.
+                    let retryAt = ProcessInfo.processInfo.systemUptime + (a.wakeNotice ? 2 : 0.75)
+                    for endpoint in candidates { nextProbe[endpoint] = retryAt }
                 }
-                if ProcessInfo.processInfo.systemUptime >= deadline {
-                    self.fail(trusted.discoveryFailure ??
-                        "The iPhone couldn’t find this Mac on Wi-Fi. Check SideExtend’s Local Network access on both devices, then try again.")
-                    return
+                if !restartedBrowse && trusted.result(for: a.macID) == nil {
+                    restartedBrowse = true
+                    trusted.retryBrowse(receiver: receiver)
                 }
                 do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
             }
+            guard self.isCurrent(a), !Task.isCancelled else { return }
+            self.wifiDiagnostic += nextProbe.isEmpty ? "\nNo verified Bonjour records or saved addresses" : "\nNo candidate passed authentication"
+            let foundCandidate = !nextProbe.isEmpty
+            let message = !foundCandidate
+                ? "Couldn’t find your Mac on Wi-Fi. Open SideExtend on the Mac and check Local Network access."
+                : "Found a Wi-Fi address, but couldn’t verify your Mac there. Make sure it’s awake and SideExtend is open."
+            let code: WiFiSupportCode = a.wakeNotice ? .macAsleep
+                : foundCandidate ? .macNotVerified : .macNotFound
+            self.fail(a.wakeNotice ? "Your Mac went to sleep. Wake and unlock it, then try again."
+                      : trusted.discoveryFailure ?? message, wifiCode: code, offerRemote: !a.wakeNotice)
         })
     }
 
     private func newAttempt(macID: String, name: String, key: SymmetricKey, mode: RemoteAccess.Mode = .desktop,
-                            route: DesktopConnectionRoute? = nil) -> Attempt {
-        let a = Attempt(macID: macID, name: name, nonce: RemoteSignal.freshNonce(), keys: RemoteAccess.Keys(pairingKey: key), mode: mode, route: route)
+                            route: DesktopConnectionRoute? = nil, requireTailscale: Bool = false,
+                            fallbackRoutes: [DesktopConnectionRoute]? = nil) -> Attempt {
+        let a = Attempt(macID: macID, name: name, nonce: RemoteSignal.freshNonce(), keys: RemoteAccess.Keys(pairingKey: key),
+                        mode: mode, route: route, requireTailscale: requireTailscale, fallbackRoutes: fallbackRoutes)
         attempt = a; activeMacID = macID
         return a
     }
 
     private func beginStreamAttempt(_ a: Attempt, receiver: StreamReceiver, key: SymmetricKey) {
         let macID = a.macID
+        if a.requiresTailscale {
+            guard let host = Self.tailnetListenerHost(from: deps.tailscaleCandidates(1)) else {
+                fail("Turn on Tailscale on your iPhone and sign in to the same Tailscale network as your Mac, then try again.")
+                return
+            }
+            a.tailnetHost = host
+        }
         let server = a.local ? nil : server(for: macID)
         if let server {
             phase = .connecting(a.name, .relay)
@@ -431,10 +665,11 @@ final class RemoteAccessClient: ObservableObject {
             fail("No relay is available. On the same Wi-Fi, open SideExtend on the Mac and tap Connect again.")
             return
         }
-        let preferredPort = a.route == .usb ? nil : PhoneStreamingOptions.load(from: deps.defaults).preferredPort
-        var requiredInterface: NWInterface.InterfaceType? = a.route == .usb || a.route == .awayFromHome ? .loopback : nil
+        let preferredPort = a.route == .usb || a.wifiStreamOnControl ? nil : PhoneStreamingOptions.load(from: deps.defaults).preferredPort
+        let loopbackOnly = a.route == .usb || a.wifiStreamOnControl || (a.route == .awayFromHome && !a.requiresTailscale)
+        var requiredInterface: NWInterface.InterfaceType? = loopbackOnly ? .loopback : nil
         #if os(iOS)
-        if a.route == .wifi { requiredInterface = .wifi }
+        if a.route == .wifi && !a.wifiStreamOnControl { requiredInterface = .wifi }
         #endif
         do {
             try receiver.startPairedStream(key: key, identity: TrustedConnections.identity(ownID, macID), onReady: { [weak self, weak a] port in
@@ -450,38 +685,67 @@ final class RemoteAccessClient: ObservableObject {
                 guard let current = deps.key(macID) else { return false }
                 return TrustedConnections.sameKey(current, key)
             }, remote: true, remoteSession: a.nonce, preferredPort: preferredPort, remoteMode: a.mode,
-               requiredInterface: requiredInterface, exclusiveRemote: a.route != nil, onFailure: { [weak self, weak a] error in
+               requiredInterface: requiredInterface, exclusiveRemote: a.route != nil || a.requiresTailscale,
+               advertisePeerToPeer: a.route == .wifi && !a.wifiStreamOnControl,
+               tailnetHost: a.tailnetHost,
+               onFailure: { [weak self, weak a] error in
                 Task { @MainActor in
                     guard let self, let a, self.isCurrent(a) else { return }
                     if let preferredPort, error == .posix(.EADDRINUSE) {
-                        self.fail("Port \(preferredPort) is in use. Set Direct port to Auto in Advanced settings, then try again.")
+                        self.fail("Port \(preferredPort) is in use. Set Direct port to Auto in Advanced settings, then try again.",
+                                  wifiCode: .phoneSetupFailed)
+                    } else if a.requiresTailscale {
+                        self.fail("The iPhone couldn’t open its Tailscale connection. Check that Tailscale is connected and try again.")
                     } else {
-                        self.fail("The iPhone could not open its secure connection. Reopen SideExtend and try again.")
+                        self.fail("The iPhone could not open its secure connection. Reopen SideExtend and try again.",
+                                  wifiCode: .phoneSetupFailed)
                     }
                 }
             })
-        } catch { fail("Couldn’t prepare a secure connection. Unlock the phone and try again."); return }
+        } catch {
+            fail("Couldn’t prepare a secure connection. Unlock the phone and try again.", wifiCode: .phoneSetupFailed)
+            return
+        }
         if a.route == .usb {
             a.tasks.append(Task { [weak self, weak a] in
                 do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
                 guard let self, let a, self.isCurrent(a), case .connecting(_, .request) = self.phase else { return }
-                self.fail("USB wasn’t verified. Use a data cable, unlock both devices, and make sure SideExtend is up to date on the Mac.")
+                self.fail("USB wasn’t verified. Use a data cable, unlock both devices, and make sure SideExtend is up to date on the Mac.",
+                          retryRoute: true)
             })
         }
-        let timeout = deps.connectTimeout
+        // A Mac found at the end of discovery still needs time for the
+        // separate authenticated stream handshake.
+        let initialTimeout = a.fallbackRoutes?.isEmpty == false ? min(deps.connectTimeout, Self.quickConnectAttemptTimeout) : deps.connectTimeout
+        let timeout = a.recoveryDeadline.map { max(3, $0 - ProcessInfo.processInfo.systemUptime) } ?? initialTimeout
         a.tasks.append(Task { [weak self, weak a] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-            guard !Task.isCancelled, let self, let a, self.isCurrent(a), case .connecting = self.phase else { return }
+            guard !Task.isCancelled, let self, let a, self.isCurrent(a) else { return }
+            if a.waitsForFirstFrame || a.mode == .trackpad { self.observe(a) }
+            guard self.isCurrent(a), case .connecting = self.phase else { return }
             if a.route == .usb {
-                self.fail("Couldn’t start Remote Control over USB. Keep the cable connected, unlock both devices, and try again.")
+                self.fail("Couldn’t start Remote Control over USB. Keep the cable connected, unlock both devices, and try again.",
+                          retryRoute: true)
             } else if a.accepted {
+                if a.requiresTailscale {
+                    self.fail("The Mac accepted the connection, but the stream didn’t start over Tailscale. Check that both devices are connected to the same Tailscale network and try again.")
+                    return
+                }
+                if a.route == .wifi { self.wifiDiagnostic += "\nMac accepted the request; stream did not start" }
                 self.fail(a.mode == .trackpad ? "Trackpad didn’t start. Keep SideExtend open on the Mac and try again." :
-                    "The Mac accepted but the stream didn’t start. Try again; if it repeats, restart SideExtend on the Mac.")
+                    "The Mac accepted the connection, but the desktop stream didn’t start. Try again.",
+                          wifiCode: .streamDidNotStart, offerRemote: true)
+            } else if a.route == .wifi, a.fallbackRoutes?.isEmpty == false {
+                self.wifiDiagnostic += "\nWi-Fi stream setup timed out"
+                self.fail("The Mac didn’t respond to the Wi-Fi stream request.", wifiCode: .requestUnanswered, offerRemote: true)
             } else if !a.registered && !a.local {
                 if self.switchToNearbyMac(a) { return }
                 self.fail("The relay is unreachable. On the same Wi-Fi, open SideExtend on your Mac and tap Connect again.")
+            } else if a.wakeNotice {
+                self.fail("Your Mac went to sleep. Wake and unlock it, then try again.", wifiCode: .macAsleep)
             } else {
-                self.fail("The Mac didn’t respond. Make sure it is awake, SideExtend is open and Remote Control is on.")
+                self.fail("The Mac didn’t respond. Make sure it is awake, SideExtend is open and Remote Control is on.",
+                          wifiCode: .requestUnanswered)
             }
         })
         a.tasks.append(Task { [weak self, weak a] in
@@ -497,13 +761,35 @@ final class RemoteAccessClient: ObservableObject {
         guard !a.sent else { return }
         a.sent = true
         let trusted = deps.trusted(), peer = a.macID, nonce = a.nonce, wifiOnly = a.route == .wifi, mode = a.mode
+        let endpoint = a.localEndpoint
+        let onControl = a.wifiStreamOnControl
         a.tasks.append(Task { [weak self, weak a] in
-            let response = await trusted.requestRemoteControl(from: peer, desktop: (nonce, port), wifiOnly: wifiOnly, mode: mode)
-            guard let self, let a, self.isCurrent(a), !Task.isCancelled, case .connecting = self.phase else { return }
-            guard let response else { self.fail("Couldn’t reach your Mac on Wi-Fi. Leave SideExtend open on both devices and try again."); return }
-            if let error = response.error { self.fail(error); return }
+            let response = await trusted.requestRemoteControl(from: peer, desktop: (nonce, port), endpoint: endpoint,
+                                                             wifiOnly: wifiOnly, peerToPeerStreamAdvertised: wifiOnly && !onControl,
+                                                             streamOnControl: onControl, mode: mode)
+            guard let self, let a, self.isCurrent(a), !Task.isCancelled, case .connecting = self.phase else {
+                response?.controlStream?.cancel()
+                return
+            }
+            guard let response else {
+                if wifiOnly { self.wifiDiagnostic += "\nNo authenticated stream request reply" }
+                self.fail("Your Mac answered the Wi-Fi check but didn’t respond to the stream request. Try again.",
+                          wifiCode: .requestUnanswered, offerRemote: true)
+                return
+            }
+            if let error = response.error { self.fail(error, wifiCode: .requestRejected); return }
             a.accepted = true
             self.phase = .connecting(a.name, .stream)
+            if let carrier = response.controlStream {
+                self.wifiDiagnostic += a.mode == .trackpad
+                    ? "\nStarting Trackpad over the iPhone’s Wi-Fi connection"
+                    : "\nStarting secure video over the iPhone’s Wi-Fi connection"
+                a.splice = RemoteSplice.direct(remote: carrier, local: NWConnection(host: "127.0.0.1", port: port, using: .tcp)) { [weak self, weak a] splice, _ in
+                    guard let self, let a, self.isCurrent(a), a.splice === splice, case .connecting = self.phase else { return }
+                    self.fail("The Wi-Fi connection closed before the stream started. Try again.",
+                              wifiCode: .closedDuringSetup, offerRemote: true)
+                }
+            }
         })
     }
 
@@ -524,10 +810,10 @@ final class RemoteAccessClient: ObservableObject {
                   route == a.keys.macRoute, !a.accepted else { return }
             if self.switchToNearbyMac(a) { return }
             a.noRoute += 1
-            guard a.noRoute <= self.deps.noRouteRetries else {
+            guard a.wakeNotice || a.noRoute <= self.deps.noRouteRetries else {
                 self.fail("The Mac isn’t reachable right now. Check that it is awake, SideExtend is open and Remote Control is on."); return
             }
-            let delay = self.deps.noRouteDelay
+            let delay = a.wakeNotice ? max(3, self.deps.noRouteDelay) : self.deps.noRouteDelay
             a.tasks.append(Task { [weak self, weak a, weak box] in
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 guard !Task.isCancelled, let self, let a, let box, self.isCurrent(a), a.mailbox === box, !a.accepted else { return }
@@ -564,7 +850,8 @@ final class RemoteAccessClient: ObservableObject {
     }
 
     private func switchToNearbyMac(_ a: Attempt) -> Bool {
-        guard a.route == nil, a.mode == .desktop, let receiver, deps.trusted().result(for: a.macID) != nil else { return false }
+        guard !a.requiresTailscale, a.route == nil, a.mode == .desktop, let receiver,
+              deps.trusted().result(for: a.macID) != nil else { return false }
         if a.canFallBackToDirect, let key = deps.key(a.macID) {
             end(restoreLocal: false)
             let local = newAttempt(macID: a.macID, name: a.name, key: key)
@@ -582,7 +869,7 @@ final class RemoteAccessClient: ObservableObject {
         guard isCurrent(a), a.registered, let port = a.listenerPort, !a.sent, let box = a.mailbox else { return }
         a.sent = true
         if case .connecting(let n, .relay) = phase { phase = .connecting(n, .request) }
-        if a.mode == .secondDisplay && !a.extensionConfirmed {
+        if a.mode != .desktop && !a.remoteModeConfirmed {
             let nonce = RemoteSignal.freshNonce()
             a.supportProbe = nonce
             let probe = RemoteSignal(kind: .probe, from: ownID, to: a.macID, nonce: nonce, timestamp: Date().timeIntervalSince1970)
@@ -590,21 +877,27 @@ final class RemoteAccessClient: ObservableObject {
             return
         }
         var candidates: [String] = []
-        if a.route != .awayFromHome {
+        if a.requiresTailscale {
+            guard let host = a.tailnetHost, let endpoint = RemoteAccess.Server(host: host, port: port.rawValue) else {
+                fail("The iPhone couldn’t prepare its Tailscale connection. Check that Tailscale is connected and try again.")
+                return
+            }
+            candidates = [endpoint.text]
+        } else if a.route != .awayFromHome {
             let settings = PhoneStreamingOptions.load(from: deps.defaults)
             let preferred = settings.preferTailscale ? deps.tailscaleCandidates(port.rawValue) : []
             candidates = preferred.isEmpty ? deps.candidates(port.rawValue) : preferred
         }
-        let signal = RemoteSignal(kind: a.mode == .secondDisplay ? .extend : .connect, from: ownID, to: a.macID, nonce: a.nonce,
+        let signal = RemoteSignal(kind: .init(mode: a.mode), from: ownID, to: a.macID, nonce: a.nonce,
                                   timestamp: Date().timeIntervalSince1970,
-                                  candidates: candidates)
+                                  candidates: candidates, requiresTailscale: a.requiresTailscale)
         if let sealed = try? signal.seal(keys: a.keys, route: a.keys.macRoute) { box.send(to: a.keys.macRoute, sealed) }
     }
 
     /// Relay leg into the per-attempt listener; re-armed while the attempt lives
     /// so the Mac's redial after a network blip finds a fresh leg.
     private func armRelay(_ a: Attempt, server: RemoteAccess.Server) {
-        guard isCurrent(a), a.splice == nil, let port = a.listenerPort else { return }
+        guard isCurrent(a), !a.requiresTailscale, a.splice == nil, let port = a.listenerPort else { return }
         let local = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
         a.splice = RemoteSplice.relay(server: server, tag: a.keys.relayTag(nonce: a.nonce), role: .phone, local: local,
             timeout: deps.relayLegTimeout,
@@ -659,11 +952,25 @@ final class RemoteAccessClient: ObservableObject {
         if let probe = a.supportProbe, signal.replyTo == probe {
             guard signal.kind == .probeOK || signal.kind == .declined else { return }
             a.supportProbe = nil
-            if let reason = signal.reason { fail(reason); return }
-            guard signal.kind == .probeOK, signal.supportsSecondDisplay == true else {
-                fail("Update SideExtend on your Mac to use Second Display away from home."); return
+            if signal.kind == .declined {
+                fail(signal.reason ?? "The Mac declined Remote Control.")
+                return
             }
-            a.extensionConfirmed = true
+            if a.mode == .trackpad {
+                // A probe also reports desktop readiness, which can depend on Screen Recording.
+                // The Trackpad request gets its own input-permission check on the Mac.
+                guard signal.supportsTrackpad == true else {
+                    fail("Update SideExtend on your Mac to use Trackpad away from home.")
+                    return
+                }
+            } else {
+                if let reason = signal.reason { fail(reason); return }
+                guard signal.supportsSecondDisplay == true else {
+                    fail("Update SideExtend on your Mac to use Second Display away from home.")
+                    return
+                }
+            }
+            a.remoteModeConfirmed = true
             a.sent = false
             sendRequestIfReady(a)
             return
@@ -671,17 +978,22 @@ final class RemoteAccessClient: ObservableObject {
         guard signal.replyTo == a.nonce else { return }
         switch signal.kind {
         case .accepted:
+            guard !a.requiresTailscale || signal.requiresTailscale else {
+                fail("Update SideExtend on your Mac to require Tailscale for Away from Home.")
+                return
+            }
             a.accepted = true
             if case .connecting(let n, _) = phase { phase = .connecting(n, .stream) }
         case .declined: fail(signal.reason ?? "The Mac declined Remote Control.")
-        case .connect, .extend, .probe, .probeOK: break
+        case .connect, .extend, .trackpad, .probe, .probeOK, .preview: break
         }
     }
 
     private func observe(_ a: Attempt) {
         guard let receiver else { return }
         // Strict: only the session adopted on THIS attempt's listener counts.
-        let live = receiver.connected && receiver.remoteSession && receiver.remoteSessionID == a.nonce &&
+        let live = (!a.requiresTailscale || a.accepted) &&
+            receiver.connected && receiver.remoteSession && receiver.remoteSessionID == a.nonce &&
             (a.mode != .trackpad || receiver.trackpadOnlySessionID == a.nonce)
         if receiver.connected && !receiver.remoteSession {
             // USB or local Wi-Fi took the receiver deliberately: step aside, don't disturb it.
@@ -689,13 +1001,20 @@ final class RemoteAccessClient: ObservableObject {
         }
         switch phase {
         case .connecting, .reconnecting:
-            if live { phase = .connected(a.name); a.tasks.removeAll { $0.isCancelled } }
+            if live && (!a.waitsForFirstFrame || receiver.link.phase.isStreaming) {
+                a.recoveryDeadline = nil
+                a.wakeNotice = false
+                phase = .connected(a.name)
+                a.tasks.removeAll { $0.isCancelled }
+            }
         case .connected(let n):
             guard !live else { return }
             guard PhoneStreamingOptions.load(from: deps.defaults).autoReconnect else {
-                fail(disconnectMessage(for: a.route) ?? "The connection to the Mac was lost. Tap Connect to try again.")
+                fail(disconnectMessage(for: a.route) ?? "The connection to the Mac was lost. Tap Connect to try again.",
+                     wifiCode: .connectionLost)
                 return
             }
+            a.wakeNotice = receiver.consumeRemoteHostSleep(for: a.nonce)
             phase = .reconnecting(n)
             a.rearms = 0
             a.relayBusy = false
@@ -705,7 +1024,33 @@ final class RemoteAccessClient: ObservableObject {
             a.splice = nil
             retiredSplice?.cancel()
             if !a.local, let server = server(for: a.macID) { armRelay(a, server: server) }
-            let timeout = deps.reconnectTimeout
+            // A verified sleep notification is different from an unknown
+            // outage. Give the user time to wake the Mac while we listen.
+            let timeout = a.wakeNotice ? max(120, deps.reconnectTimeout) : deps.reconnectTimeout
+            if (a.route == .wifi && a.local) || (a.route == .awayFromHome && !a.local) || a.requiresTailscale {
+                // Let the existing Mac sender redial first. If the Mac lost
+                // that sender, authenticate a new stream on the saved pairing.
+                let deadline = ProcessInfo.processInfo.systemUptime + timeout
+                let grace = min(a.route == .wifi ? 2 : 5, timeout / 4)
+                a.tasks.append(Task { [weak self, weak a] in
+                    do { try await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000)) } catch { return }
+                    guard let self, let a, self.isCurrent(a), case .reconnecting = self.phase,
+                          let receiver = self.receiver else { return }
+                    guard let key = self.deps.key(a.macID) else {
+                        self.fail("This Mac is no longer paired. Pair again with its QR code.")
+                        return
+                    }
+                    self.end(restoreLocal: false)
+                    let next = self.newAttempt(macID: a.macID, name: a.name, key: key, mode: a.mode, route: a.route,
+                                               requireTailscale: a.requireTailscale)
+                    next.local = a.local
+                    next.recoveryDeadline = deadline
+                    next.wakeNotice = a.wakeNotice
+                    if next.local { self.discoverWiFiMac(for: next, receiver: receiver, key: key) }
+                    else { self.beginStreamAttempt(next, receiver: receiver, key: key) }
+                })
+                return
+            }
             a.tasks.append(Task { [weak self, weak a] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 guard !Task.isCancelled, let self, let a, self.isCurrent(a), case .reconnecting = self.phase else { return }
@@ -715,9 +1060,27 @@ final class RemoteAccessClient: ObservableObject {
         }
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, wifiCode: WiFiSupportCode? = nil, offerRemote: Bool = false, retryRoute: Bool = false) {
+        let wifiCode = attempt?.route == .wifi ? wifiCode : nil
+        if let wifiCode { wifiDiagnostic += "\nWi-Fi support code: \(wifiCode.rawValue)" }
+        if let attempt, (offerRemote || retryRoute), case .connecting = phase,
+           let next = attempt.fallbackRoutes?.first, let receiver {
+            if attempt.route == .wifi {
+                let action = attempt.mode == .trackpad ? "Trackpad" : "Quick Connect"
+                wifiDiagnostic += "\n\(action): trying \(next.title)"
+            }
+            startConnection(macID: attempt.macID, name: attempt.name, receiver: receiver, mode: attempt.mode,
+                            route: next, fallbackRoutes: attempt.fallbackRoutes.map { Array($0.dropFirst()) })
+            return
+        }
+        if offerRemote, let attempt, attempt.route == .wifi, attempt.mode == .desktop, server(for: attempt.macID) != nil {
+            failedWiFiMacID = attempt.macID
+        } else {
+            failedWiFiMacID = nil
+        }
         end(restoreLocal: true)
-        phase = .failed(message)
+        phase = .failed(message, wifiCode: wifiCode)
+        if failedWiFiMacID != nil { refreshAvailability() }
     }
 
     private func disconnectMessage(for route: DesktopConnectionRoute?) -> String? {
@@ -730,7 +1093,11 @@ final class RemoteAccessClient: ObservableObject {
     }
 
     /// Ends the attempt; returns the phone to its local listener.
-    func cancel() { end(restoreLocal: true); phase = .idle }
+    func cancel() {
+        failedWiFiMacID = nil
+        end(restoreLocal: true)
+        phase = .idle
+    }
 
     private func end(restoreLocal: Bool) {
         guard let a = attempt else { return }
@@ -746,6 +1113,7 @@ final class RemoteAccessClient: ObservableObject {
     var ownsSession: Bool { attempt != nil }
     func userDisconnect(completion: (() -> Void)? = nil) {
         guard attempt != nil else { completion?(); return }
+        receiver?.holdCable()
         receiver?.resetInputs()
         end(restoreLocal: true); phase = .idle
         completion?()
@@ -851,27 +1219,63 @@ final class RemoteAccessClient: ObservableObject {
 
     // MARK: Direct candidates
 
-    /// Non-loopback IPv4 and global IPv6 addresses with the remote listener port.
-    nonisolated static func localCandidates(port: UInt16, tailscaleOnly: Bool = false) -> [String] {
-        var result: [(address: String, rank: Int)] = []
+    enum CandidateScope { case remote, tailscale, nearbyPairing }
+
+    /// One address of an up, non-loopback interface, as read from getifaddrs.
+    struct InterfaceAddress: Equatable {
+        var interface: String
+        var address: String
+        /// Broadcast-capable and not point-to-point: a shared LAN segment.
+        var lan: Bool
+    }
+
+    nonisolated static func localCandidates(port: UInt16, scope: CandidateScope = .remote) -> [String] {
+        var addresses: [InterfaceAddress] = []
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return [] }
         defer { freeifaddrs(list) }
         for item in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            guard let sa = item.pointee.ifa_addr, (item.pointee.ifa_flags & UInt32(IFF_UP)) != 0,
-                  (item.pointee.ifa_flags & UInt32(IFF_LOOPBACK)) == 0 else { continue }
+            let flags = item.pointee.ifa_flags
+            guard let sa = item.pointee.ifa_addr, (flags & UInt32(IFF_UP)) != 0,
+                  (flags & UInt32(IFF_LOOPBACK)) == 0 else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             let family = Int32(sa.pointee.sa_family)
             guard family == AF_INET || family == AF_INET6 else { continue }
             let length = socklen_t(family == AF_INET ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size)
             guard getnameinfo(sa, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
-            let text = String(cString: host)
-            let interface = String(cString: item.pointee.ifa_name)
-            guard let rank = directCandidateRank(address: text, interface: interface, tailscaleOnly: tailscaleOnly) else { continue }
-            let entry = family == AF_INET6 ? "[\(text)]:\(port)" : "\(text):\(port)"
-            if !result.contains(where: { $0.address == entry }) { result.append((entry, rank)) }
+            addresses.append(.init(interface: String(cString: item.pointee.ifa_name), address: String(cString: host),
+                                   lan: (flags & UInt32(IFF_BROADCAST)) != 0 && (flags & UInt32(IFF_POINTOPOINT)) == 0))
         }
+        return candidates(from: addresses, port: port, scope: scope)
+    }
+
+    nonisolated static func candidates(from addresses: [InterfaceAddress], port: UInt16, scope: CandidateScope) -> [String] {
+        var result: [(address: String, rank: Int, virtual: Bool)] = []
+        for item in addresses {
+            let rank: Int?
+            switch scope {
+            case .nearbyPairing:
+                rank = item.lan ? LocalPairingInvite.addressRank(item.address) : nil
+            case .remote, .tailscale:
+                rank = directCandidateRank(address: item.address, interface: item.interface, tailscaleOnly: scope == .tailscale)
+            }
+            guard let rank else { continue }
+            let entry = item.address.contains(":") ? "[\(item.address)]:\(port)" : "\(item.address):\(port)"
+            if !result.contains(where: { $0.address == entry }) {
+                result.append((entry, rank, scope == .nearbyPairing && isVirtualizationInterface(item.interface)))
+            }
+        }
+        // A VM host bridge is unreachable from a phone. Offer it only when it is the sole path.
+        if result.contains(where: { !$0.virtual }) { result.removeAll(where: \.virtual) }
         return result.sorted { $0.rank < $1.rank }.prefix(6).map(\.address)
+    }
+
+    /// macOS virtualization host interfaces: vmnet/vmenet and the bridge100+ that
+    /// Virtualization.framework and Internet Sharing create. bridge0 is Thunderbolt Bridge.
+    nonisolated static func isVirtualizationInterface(_ name: String) -> Bool {
+        if name.hasPrefix("vmenet") || name.hasPrefix("vmnet") { return true }
+        guard name.hasPrefix("bridge"), let index = Int(name.dropFirst("bridge".count)) else { return false }
+        return index >= 100
     }
 
     nonisolated static func directCandidateRank(address: String, interface: String, tailscaleOnly: Bool) -> Int? {
@@ -893,9 +1297,52 @@ final class RemoteAccessClient: ObservableObject {
     }
 
     nonisolated static func isTailscaleAddress(_ address: String) -> Bool {
-        if address.lowercased().hasPrefix("fd7a:115c:a1e0:") { return true }
-        let octets = address.split(separator: ".", omittingEmptySubsequences: false)
-        let parts = octets.compactMap { UInt8($0) }
-        return octets.count == 4 && parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
+        RemoteAccess.isTailscaleAddress(address)
+    }
+
+    nonisolated static func tailnetListenerHost(from candidates: [String]) -> String? {
+        let hosts = candidates.compactMap { candidate -> String? in
+            guard let endpoint = RemoteAccess.Server(candidate), endpoint.webSocketURL == nil,
+                  RemoteAccess.isTailscaleAddress(endpoint.host) else { return nil }
+            return endpoint.host
+        }
+        return hosts.first { IPv4Address($0) != nil } ?? hosts.first
+    }
+}
+
+/// A value delivered once from callbacks on any queue, awaited with a timeout.
+final class OneShot<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value?
+    private var waiter: CheckedContinuation<Value, Never>?
+
+    func resolve(_ new: Value) {
+        lock.lock()
+        guard value == nil else { lock.unlock(); return }
+        value = new
+        let pending = waiter; waiter = nil
+        lock.unlock()
+        pending?.resume(returning: new)
+    }
+
+    /// Calls `start` once waiting, then returns the first resolved value, or
+    /// `otherwise()` when `timeout` passes or the task is cancelled.
+    func wait(timeout: TimeInterval, start: () -> Void, otherwise: @escaping () -> Value) async throws -> Value {
+        let deadline = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) } catch { return }
+            self?.resolve(otherwise())
+        }
+        defer { deadline.cancel() }
+        let result: Value = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if let value { lock.unlock(); continuation.resume(returning: value); return }
+                waiter = continuation
+                lock.unlock()
+                start()
+            }
+        } onCancel: { [weak self] in self?.resolve(otherwise()) }
+        try Task.checkCancellation()
+        return result
     }
 }

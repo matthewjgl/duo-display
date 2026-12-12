@@ -23,6 +23,19 @@ enum PhoneHomeStyle {
     static let corner: CGFloat = 16
 }
 
+enum StudioPalette {
+    static let background = Color(red: 0.022, green: 0.025, blue: 0.055)
+    static let tile = Color(red: 0.055, green: 0.063, blue: 0.094)
+    static let secondary = Color(red: 0.64, green: 0.67, blue: 0.74)
+    static let edgeBlue = Color(red: 0.22, green: 0.46, blue: 1)
+    static let edgeViolet = Color(red: 0.62, green: 0.34, blue: 1)
+    static let cobaltTop = Color(red: 0.10, green: 0.42, blue: 1)
+    static let cobaltBottom = Color(red: 0.05, green: 0.30, blue: 0.93)
+    static let link = Color(red: 0.45, green: 0.65, blue: 1)
+    static let green = Color(red: 0.20, green: 0.84, blue: 0.48)
+    static let amber = Color(red: 1, green: 0.72, blue: 0.25)
+}
+
 enum PhoneDashboardColor {
     static let blue = Color(red: 0.15, green: 0.50, blue: 1)
     static let brandBlue = Color(red: 0.10, green: 0.63, blue: 1)

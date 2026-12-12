@@ -4,20 +4,16 @@ import SwiftUI
 /// few named styles the Mac views apply. Always dark, whatever the system
 /// appearance. Also compiled into the receiver app, so it stays macOS 12 API.
 enum MacTheme {
-    // One palette for both apps: the phone's values, by reference.
-    static let background = PhoneHomeStyle.background
-    static let card = PhoneHomeStyle.card
+    static let background = StudioPalette.background
+    static let card = StudioPalette.tile
     static let chip = PhoneHomeStyle.chip
     static let border = PhoneHomeStyle.border
     static let buttonBorder = PhoneHomeStyle.buttonBorder
-    static let accent = PhoneHomeStyle.accent
-    static let primaryTop = PhoneHomeStyle.primaryTop
-    static let primaryBottom = PhoneHomeStyle.primaryBottom
-    static let primaryBorder = PhoneHomeStyle.primaryBorder
-    static let green = PhoneHomeStyle.green
+    static let accent = StudioPalette.link
+    static let green = StudioPalette.green
     static let icon = PhoneHomeStyle.icon
     static let idleIcon = PhoneHomeStyle.idleIcon
-    static let secondary = PhoneHomeStyle.secondary
+    static let secondary = StudioPalette.secondary
     static let corner = PhoneHomeStyle.corner
     /// The round well behind a row's leading icon (the phone's Support row).
     static let iconWell = Color(red: 0.10, green: 0.13, blue: 0.18)
@@ -30,7 +26,12 @@ extension View {
         foregroundStyle(Color.white, MacTheme.secondary)
             .tint(MacTheme.accent)
             .buttonStyle(.macSecondary)
-            .background(MacTheme.background)
+            .background {
+                MacTheme.background.overlay {
+                    RadialGradient(colors: [StudioPalette.edgeViolet.opacity(0.19), .clear],
+                                   center: .topTrailing, startRadius: 8, endRadius: 460)
+                }
+            }
             .environment(\.colorScheme, .dark)
     }
 
@@ -64,11 +65,14 @@ struct MacCardModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         content
             .background(prominent
-                        ? AnyShapeStyle(LinearGradient(colors: [MacTheme.primaryTop, MacTheme.primaryBottom],
+                        ? AnyShapeStyle(LinearGradient(colors: [StudioPalette.edgeBlue.opacity(0.23), MacTheme.card,
+                                                               StudioPalette.edgeViolet.opacity(0.19)],
                                                        startPoint: .topLeading, endPoint: .bottomTrailing))
                         : AnyShapeStyle(MacTheme.card), in: shape)
-            .overlay(shape.strokeBorder(prominent ? MacTheme.primaryBorder : MacTheme.border,
-                                        lineWidth: prominent ? 1.5 : 1))
+            .overlay(shape.strokeBorder(prominent
+                                        ? AnyShapeStyle(LinearGradient(colors: [StudioPalette.edgeBlue, StudioPalette.edgeViolet],
+                                                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        : AnyShapeStyle(MacTheme.border), lineWidth: 1))
             .shadow(color: prominent ? MacTheme.accent.opacity(0.28) : .clear, radius: 8)
             .environment(\.colorScheme, .dark)
     }
@@ -94,7 +98,10 @@ struct MacButtonStyle: ButtonStyle {
             .foregroundColor(configuration.role == .destructive ? MacTheme.destructive : .white)
             .padding(.horizontal, horizontal)
             .padding(.vertical, vertical)
-            .background(primary ? MacTheme.accent : MacTheme.chip, in: shape)
+            .background(primary
+                        ? AnyShapeStyle(LinearGradient(colors: [StudioPalette.cobaltTop, StudioPalette.cobaltBottom],
+                                                       startPoint: .top, endPoint: .bottom))
+                        : AnyShapeStyle(MacTheme.chip), in: shape)
             .overlay(shape.strokeBorder(primary ? Color.clear : MacTheme.buttonBorder, lineWidth: 1))
             .contentShape(shape)
             .opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
@@ -116,8 +123,8 @@ struct MacSidebarItemStyle: ButtonStyle {
             .font(.system(size: 13, weight: selected ? .semibold : .regular))
             .foregroundColor(selected ? .white : MacTheme.secondary)
             .padding(.horizontal, 10).padding(.vertical, 9)
-            .background(selected ? MacTheme.card : .clear, in: shape)
-            .overlay(shape.strokeBorder(selected ? MacTheme.border : .clear, lineWidth: 1))
+            .background(selected ? StudioPalette.cobaltTop.opacity(0.17) : .clear, in: shape)
+            .overlay(shape.strokeBorder(selected ? StudioPalette.edgeBlue.opacity(0.42) : .clear, lineWidth: 1))
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
@@ -252,7 +259,7 @@ struct DuoWorkspaceOverview: View {
             .padding(.vertical, 6)
         }
         .padding(20).frame(maxWidth: .infinity)
-        .macCard(prominent: connected)
+        .macCard(prominent: true)
         .accessibilityElement(children: .combine)
     }
 }

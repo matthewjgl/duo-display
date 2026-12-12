@@ -29,6 +29,9 @@ final class PairingApprovalCoordinator: ObservableObject {
     }
     @Published private(set) var prompt: Prompt?
     @Published private(set) var status = ""
+    #if os(macOS)
+    @Published var showsApprovalInPairingSheet = false
+    #endif
     private var key: SymmetricKey?
     @Published private(set) var localApproved = false
     private var remoteApproved = false
@@ -42,7 +45,7 @@ final class PairingApprovalCoordinator: ObservableObject {
     var cancelled: (() -> Void)?
 
     init(ownID: String = PairingApprovalCoordinator.localID,
-         alreadyTrusted: @escaping (String) throws -> Bool = { try SecurePairingKeyStore.load(peerID: $0) != nil },
+         alreadyTrusted: @escaping (String) throws -> Bool = { try SecurePairingKeyStore.hasCurrentPairing($0) },
          save: @escaping (SymmetricKey, String) throws -> Void = { try SecurePairingKeyStore.save($0, peerID: $1) }) {
         self.ownID = ownID
         self.save = save
@@ -100,6 +103,10 @@ final class PairingApprovalCoordinator: ObservableObject {
     private func finishIfReady(now: Date) {
         guard localApproved, remoteApproved, let prompt, let key, now < deadline else { return }
         do {
+            guard try !alreadyTrusted(prompt.peerID) else {
+                cancel(message: Failure.alreadyTrusted.localizedDescription)
+                return
+            }
             try save(key, prompt.peerID)
             TrustedPeerRegistry.rememberName(prompt.name, peer: prompt.peerID)
             let peer = prompt.peerID

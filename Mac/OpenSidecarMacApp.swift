@@ -28,7 +28,7 @@ struct DuoDisplayMacApp: App {
             get: { controller.presentation == .menuBar },
             set: { _ in }
         )) {
-            ContentView(controller: controller, updater: appDelegate.updater)
+            MacStudioMenu(controller: controller, updater: appDelegate.updater)
         } label: {
             // Optional compact "18 ms" next to the icon (Settings: "Show
             // latency next to the menu bar icon"). Off by default.
@@ -46,6 +46,7 @@ struct DuoDisplayMacApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var pairingApprovalWindow: PairingApprovalWindow?
     // Development builds keep their own identity and must never update to Release.
     #if DEBUG
     let updater: SPUStandardUpdaterController? = nil
@@ -55,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        pairingApprovalWindow = PairingApprovalWindow(pairing: .shared)
         // Hand the updater to the control window, which is built outside the
         // SwiftUI App scene (NSHostingView), so it can offer the same button.
         MainWindow.updater = updater
@@ -87,28 +89,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// The control panel as a regular window, for Dock/background presentation.
 @MainActor
 enum MainWindow {
+    private static let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
     private static var window: NSWindow?
+    private static var hasContent = false
+    static let pageRequests = PassthroughSubject<DuoMacPage, Never>()
     // Set once at launch by AppDelegate so the control window can share the
     // app's single Sparkle updater.
     static var updater: SPUStandardUpdaterController?
 
-    static func show(initialPage: DuoMacPage = .devices, guidedSetup: Bool = false) {
-        if window == nil {
-            let w = NSWindow(
-                contentRect: NSRect(origin: .zero, size: ContentView.size),
-                styleMask: [.titled, .closable, .miniaturizable],
-                backing: .buffered, defer: false)
-            w.title = "SideExtend"
-            w.contentView = NSHostingView(
+    /// The workspace's AppKit window number, the one SideExtend window Remote
+    /// Control may show (OwnWindowCapturePolicy). Allocates the empty,
+    /// nondeferred shell if needed: no content, showing, activation or focus.
+    /// The number stays the same through first show, close and reopen.
+    static func captureWindowNumber() -> Int { shell().windowNumber }
+
+    private static func shell() -> NSWindow {
+        if let window { return window }
+        let w = NSWindow(contentRect: NSRect(origin: .zero, size: ContentView.size),
+                         styleMask: style, backing: .buffered, defer: false)
+        w.title = "SideExtend"
+        w.isReleasedWhenClosed = false
+        window = w
+        return w
+    }
+
+    static func show(initialPage: DuoMacPage? = nil, guidedSetup: Bool = false) {
+        let w = shell()
+        if !hasContent {
+            let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(origin: .zero, size: ContentView.size)
+            let available = NSWindow.contentRect(forFrameRect: visibleFrame, styleMask: style).size
+            let initial = ContentView.fittingSize(in: available)
+            let hosting = NSHostingView(
                 rootView: ContentView(controller: SenderController.shared,
-                                      updater: updater, initialPage: initialPage,
+                                      updater: updater, initialPage: initialPage ?? .devices,
                                       guidedSetup: guidedSetup))
-            w.isReleasedWhenClosed = false
+            hosting.sizingOptions = []
+            w.contentView = hosting
+            w.contentMinSize = CGSize(width: min(620, initial.width), height: min(400, initial.height))
+            w.setContentSize(initial)
             w.center()
-            window = w
+            hasContent = true
+        } else if let initialPage {
+            pageRequests.send(initialPage)
         }
-        window?.makeKeyAndOrderFront(nil)
+        w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+private struct MacStudioMenu: View {
+    @ObservedObject var controller: SenderController
+    @StateObject private var permissions = PermissionMonitor()
+    @Environment(\.dismiss) private var dismiss
+    let updater: SPUStandardUpdaterController?
+
+    private var needsSetup: Bool { !permissions.screenRecording || !permissions.inputControl }
+
+    private var status: (title: String, symbol: String, color: Color) {
+        if controller.running { return ("Connected", "display", StudioPalette.green) }
+        if needsSetup { return ("Finish setup", "lock.shield", StudioPalette.amber) }
+        return ("Ready to connect", "laptopcomputer", StudioPalette.link)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            MacWordmark()
+            HStack(spacing: 11) {
+                MacIconWell(symbol: status.symbol, tint: status.color)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Host.current().localizedName ?? "This Mac")
+                        .font(.headline).lineLimit(1)
+                    Label {
+                        Text(status.title)
+                    } icon: {
+                        Circle().fill(status.color).frame(width: 6, height: 6)
+                    }
+                    .font(.caption).foregroundStyle(MacTheme.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(12).macCard(prominent: true)
+            Button(needsSetup ? "Open Permissions" : "Open Devices") {
+                open(needsSetup ? .permissions : .devices)
+            }
+            .buttonStyle(.macPrimary).controlSize(.large)
+            VStack(spacing: 3) {
+                shortcut("Devices", symbol: "rectangle.on.rectangle", color: StudioPalette.link, page: .devices)
+                shortcut("Streaming", symbol: "display", color: StudioPalette.edgeViolet, page: .picture)
+                shortcut("Away from Home", symbol: "globe", color: StudioPalette.green, page: .remote)
+                shortcut("Preferences", symbol: "gearshape", color: MacTheme.icon, page: .app)
+                shortcut("Permissions", symbol: "lock.shield", color: MacTheme.icon, page: .permissions)
+            }
+            .padding(5).macCard()
+            HStack(spacing: 10) {
+                if controller.running {
+                    Button("Disconnect All", role: .destructive) { controller.disconnectAll() }
+                } else if let updater {
+                    CheckForUpdatesView(updater: updater)
+                }
+                Spacer()
+                Button("Quit SideExtend") { NSApp.terminate(nil) }
+            }
+            .controlSize(.small)
+        }
+        .padding(15)
+        .frame(width: 348)
+        .macSurface()
+    }
+
+    private func shortcut(_ title: String, symbol: String, color: Color, page: DuoMacPage) -> some View {
+        Button { open(page) } label: {
+            HStack(spacing: 11) {
+                Image(systemName: symbol).frame(width: 20).foregroundColor(color)
+                Text(title)
+                Spacer()
+                Image(systemName: "chevron.forward").font(.caption).foregroundStyle(MacTheme.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(MacSidebarItemStyle(selected: false))
+    }
+
+    private func open(_ page: DuoMacPage) {
+        dismiss()
+        MainWindow.show(initialPage: page)
     }
 }
 
@@ -445,6 +549,11 @@ final class SenderController: ObservableObject {
     // cable opt-out even while the record is briefly gone (receiver asleep).
     private var everOnCable: Set<String> = []
 
+    #if DEBUG
+    /// Offscreen layout previews can render Devices without starting any connection services.
+    init(forLayoutPreview: Void) {}
+    #endif
+
     init() {
         liveTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -453,10 +562,8 @@ final class SenderController: ObservableObject {
             }
         }
         startBrowsing()
-        PairingDiscovery.shared.onApprovalNeeded = { MainWindow.show() }
-        RemoteAccessHost.shared.onApprovalNeeded = { MainWindow.show() }
         RemoteAccessHost.shared.refresh()
-        PairingDiscovery.shared.advertise(name: Host.current().localizedName ?? "Mac", persistent: true)
+        PairingDiscovery.shared.restoreNearbyVisibility(name: Host.current().localizedName ?? "Mac")
         TrustedConnections.shared.remoteHandler = { peer, request in
             RemoteAccessHost.shared.requestFromTrustedLAN(peer, request: request)
         }
@@ -488,14 +595,17 @@ final class SenderController: ObservableObject {
         TrustedConnections.shared.onNetworkPathChanged = { RemoteAccessHost.shared.recoverRelayReachability() }
         let workspace = NSWorkspace.shared.notificationCenter
         trustedLifecycleObservers.append(workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in TrustedConnections.shared.suspendForSleep() }
+            Task { @MainActor in
+                RemoteAccessHost.shared.announceSleep()
+                TrustedConnections.shared.suspendForSleep()
+            }
         })
         for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             trustedLifecycleObservers.append(workspace.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     self?.trustedSessionUnavailable = false
                     self?.browser?.recover()
-                    PairingDiscovery.shared.recover()
+                    PairingDiscovery.shared.recover(afterNetworkChange: event == NSWorkspace.didWakeNotification)
                     TrustedConnections.shared.resumeAfterWake()
                     if event == NSWorkspace.didWakeNotification { RemoteAccessHost.shared.recoverRelayReachability() }
                     else { RemoteAccessHost.shared.refresh() }
@@ -1248,6 +1358,7 @@ final class SenderController: ObservableObject {
             let firstHello = session.deviceID == nil
             session.deviceID = info.id
             session.deviceKind = info.device
+            if info.cableHold == true { session.usbUpgradeSuppressed = true }
             self.recordNames(fromHello: info, session: session)
             if firstHello, userInitiated {
                 switch target {
@@ -1357,13 +1468,16 @@ final class SenderController: ObservableObject {
         sender.onTransportPath = { [weak session] wired in
             session?.wired = wired
         }
-        sender.onPeerClosed = { [weak self, weak session] in
+        sender.onPeerClosed = { [weak self, weak session] cableHold in
             // The receiver app quit — a deliberate goodbye, so no reconnect
             // waits around. Reopening the app is a fresh start handled by
-            // the normal discovery/auto-connect paths.
+            // the normal discovery/auto-connect paths. A user Disconnect on
+            // the phone (`cableHold`) also leaves the cable alone — no
+            // plug-in dial, no move onto USB — until the device is
+            // replugged or connected by hand.
             guard let self, let session else { return }
             Log.info("session \(session.id) closed by the receiver — ending")
-            if session.onUSB, let udid = session.usbUDID, AOA.serial(fromUDID: udid) != nil {
+            if session.onUSB, let udid = session.usbUDID, cableHold || AOA.serial(fromUDID: udid) != nil {
                 self.receiverClosedOnCable.insert(udid)
             }
             self.end(session)
@@ -1773,6 +1887,7 @@ final class PermissionMonitor: ObservableObject {
 struct ContentView: View {
     @ObservedObject var controller: SenderController
     @AppStorage(PhoneClipboardItem.macEnabledKey) private var clipboardSharing = false
+    @AppStorage(FileTransferWire.macEnabledKey) private var receiveFiles = false
     @ObservedObject private var pairingDiscovery = PairingDiscovery.shared
     @ObservedObject private var trustedConnections = TrustedConnections.shared
     @StateObject private var permissions = PermissionMonitor()
@@ -1781,6 +1896,9 @@ struct ContentView: View {
     let updater: SPUStandardUpdaterController?
 
     static let size = CGSize(width: 820, height: 640)
+    static func fittingSize(in available: CGSize) -> CGSize {
+        CGSize(width: min(size.width, available.width), height: min(size.height, available.height))
+    }
     @State private var page: DuoMacPage
     @State private var showPairingQR = false
 
@@ -1799,56 +1917,24 @@ struct ContentView: View {
     }
 
     var body: some View {
-        content.modifier(PairingApprovalPresenter()).macSurface()
+        content.macSurface()
             .sheet(isPresented: $showPairingQR) { NearbyPairingQRSheet() }
-    }
-
-    /// Explains why iPhones can't find this Mac, instead of a silent missing entry on the phone.
-    private var notDiscoverableCard: some View {
-        DuoMacCard(pairingDiscovery.registrationBlocked ? "iPhones can't find this Mac" : "Opening pairing on this network…",
-                   symbol: "exclamationmark.triangle") {
-            Text(pairingDiscovery.registrationBlocked
-                 ? "macOS is blocking SideExtend from the local network. Turn on SideExtend in System Settings → Privacy & Security → Local Network, then quit and reopen SideExtend."
-                 : pairingDiscovery.status)
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                if pairingDiscovery.registrationBlocked {
-                    Button("Open Local Network Settings") { PermissionMonitor.openPrivacyPane("Privacy_LocalNetwork") }
-                        .buttonStyle(.macPrimary)
-                    Button("Reopen SideExtend") { PermissionSetupGuide.reopen() }
-                }
-                Button("Try again") {
-                    PairingDiscovery.shared.advertise(name: Host.current().localizedName ?? "Mac", persistent: true)
-                }
-            }
-        }
+            .onReceive(MainWindow.pageRequests) { page = $0 }
     }
 
     private var content: some View {
         HStack(spacing: 0) {
             sidebar
+                .background(MacTheme.background.opacity(0.78))
             Divider()
             VStack(spacing: 0) {
                 HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(page.rawValue).font(.system(size: 25, weight: .bold))
+                        Text(page.rawValue).font(.system(size: 27, weight: .bold))
                         Text(page.subtitle).font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if page == .devices {
-                        Button { showPairingQR = true } label: {
-                            Label("Pairing QR code", systemImage: "qrcode")
-                        }
-                        .disabled(pairingDiscovery.listenerPort == nil)
-                        .help("Show a code the iPhone can scan to pair over this network, even when it can't find this Mac automatically.")
-                        if pairingDiscovery.isAdvertising {
-                            Label("Ready to pair", systemImage: "checkmark.shield")
-                                .macChip()
-                        } else {
-                            Button("Pair device") {
-                                PairingDiscovery.shared.advertise(name: Host.current().localizedName ?? "Mac", persistent: true)
-                            }.buttonStyle(.macPrimary)
-                        }
                         Button(action: arrangeDisplays) {
                             Label("Arrange Displays…", systemImage: "rectangle.3.group")
                         }
@@ -1885,11 +1971,20 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .toggleStyle(.switch)
     }
 
     private var sidebar: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                sidebarContents.frame(minHeight: geometry.size.height, alignment: .top)
+            }
+        }
+        .frame(width: 194)
+    }
+
+    private var sidebarContents: some View {
         VStack(alignment: .leading, spacing: 28) {
             MacWordmark()
                 .padding(.horizontal, 8).padding(.top, 10)
@@ -1932,7 +2027,7 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(14).frame(width: 194).frame(maxHeight: .infinity)
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func arrangeDisplays() {
@@ -1954,9 +2049,9 @@ struct ContentView: View {
 
     private var devicesPage: some View {
         VStack(alignment: .leading, spacing: 20) {
-            if !pairingDiscovery.isAdvertising { notDiscoverableCard }
             DuoWorkspaceOverview(connected: controller.running,
                                  extended: controller.mode == .extend)
+            NearbyPairingVisibilityCard(discovery: pairingDiscovery) { showPairingQR = true }
             HStack {
                 Text(controller.running ? "Your displays" : "Nearby devices").font(.headline)
                 Text("\(controller.deviceEntries.count)")
@@ -1976,6 +2071,7 @@ struct ContentView: View {
                     Text("Bring your next screen online").font(.headline)
                     Text("Open SideExtend on your iPhone, iPad or Mac.\nConnect a USB cable or join the same Wi-Fi network.")
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Button("Set up Away from Home") { page = .remote }
                 }
                 .padding(28).frame(maxWidth: .infinity)
                 .macCard()
@@ -2012,9 +2108,6 @@ struct ContentView: View {
                     HStack {
                         Button("Retry discovery") { controller.retryDiscovery() }
                         Button("Show logs") { Log.revealInFinder() }
-                        if pairingDiscovery.isAdvertising {
-                            Button("Stop new pairing") { pairingDiscovery.stop() }
-                        }
                     }
                 }.padding(.top, 10).textSelection(.enabled)
             }.font(.caption).foregroundStyle(.secondary)
@@ -2109,6 +2202,9 @@ struct ContentView: View {
         DuoMacCard("Trusted phones", symbol: "lock.shield") {
             Toggle("Share clipboard with paired phones", isOn: $clipboardSharing)
             Text("When sharing is also on in the phone’s Advanced settings, SideExtend can share newly copied text and small images with that device.")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle("Receive files from paired phones", isOn: $receiveFiles)
+            Text("Files you send with Send to Mac on a connected phone are saved to Downloads, up to 100 MB each. Existing files are never replaced.")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Allow paired phones to connect over Wi-Fi", isOn: $trustedConnections.allowTrustedPhones)
             Text("After one matching-code approval, trusted phones can connect while this Mac is awake, unlocked, running SideExtend and has capture/control permissions. No Pair a phone click is needed again. Turning this off closes phone-initiated Wi-Fi sessions; USB and Mac-initiated connections remain available.")
@@ -2237,6 +2333,7 @@ struct ContentView: View {
                 }
                 if permissions.screenRecording && permissions.inputControl {
                     Button("Continue") { setupGuide.stop(); page = .devices }.buttonStyle(.macPrimary)
+                    Button("Set up Away from Home") { setupGuide.stop(); page = .remote }
                 } else {
                     Button("Finish later") { setupGuide.stop(); page = .devices }
                 }

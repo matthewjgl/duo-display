@@ -8,6 +8,8 @@ import SwiftUI
 enum LocalNetworkStatus: Equatable {
     case unknown
     case checking
+    /// A successful browse was saved. A new check is needed for current network conditions.
+    case previouslyAllowed
     /// Bonjour browsing ran without a policy denial, which macOS reports when Local Network is off.
     case allowed
     case available
@@ -19,7 +21,7 @@ enum LocalNetworkStatus: Equatable {
         switch self {
         case .unknown: return "Not yet verified"
         case .checking: return "Checking local discovery…"
-        case .allowed: return "Allowed"
+        case .previouslyAllowed, .allowed: return "Ready to browse"
         case .available: return "Local discovery working"
         case .connected: return "Local connection working"
         case .denied: return "Local discovery blocked by macOS"
@@ -32,8 +34,10 @@ enum LocalNetworkStatus: Equatable {
             return "No nearby device responded to this check. This does not mean permission was denied. To test Wi-Fi connectivity, open SideExtend on a phone on the same network."
         case .checking:
             return "Checking Bonjour without interrupting your display session."
+        case .previouslyAllowed:
+            return "SideExtend verified local discovery before. It rechecks in the background when you open Permissions."
         case .allowed:
-            return "macOS lets SideExtend look for devices on your network. Open SideExtend on your iPhone on the same Wi-Fi to connect."
+            return "Bonjour started. No nearby device has responded to this check yet. Open SideExtend on a phone on the same local network."
         case .available:
             return "A device was discovered on a network interface. This verifies discovery, not pairing or a display connection."
         case .connected:
@@ -51,7 +55,7 @@ struct LocalNetworkPermissionRow: View {
     let openSettings: () -> Void
     private var symbol: String {
         switch status {
-        case .allowed, .available, .connected: return "checkmark.circle.fill"
+        case .previouslyAllowed, .allowed, .available, .connected: return "checkmark.circle.fill"
         case .denied: return "xmark.circle.fill"
         case .unavailable: return "exclamationmark.triangle.fill"
         default: return "questionmark.circle"
@@ -59,7 +63,7 @@ struct LocalNetworkPermissionRow: View {
     }
     private var color: Color {
         switch status {
-        case .allowed, .available, .connected: return MacTheme.green
+        case .previouslyAllowed, .allowed, .available, .connected: return MacTheme.green
         case .denied: return .red
         case .unavailable: return .orange
         case .checking: return MacTheme.accent
@@ -118,7 +122,8 @@ private final class LocalNetworkBrowserCheck: LocalNetworkChecking {
 
 @MainActor
 final class LocalNetworkPermissionMonitor: ObservableObject {
-    @Published private(set) var status: LocalNetworkStatus = .unknown
+    private static let verifiedBrowseKey = "sideextend.localNetwork.lastBrowseAllowed.v1"
+    @Published private(set) var status: LocalNetworkStatus
     private var probe: LocalNetworkChecking?
     private var deadline: Task<Void, Never>?
     private var generation = 0
@@ -127,16 +132,20 @@ final class LocalNetworkPermissionMonitor: ObservableObject {
     private var connectionEvidence: () -> Bool = { false }
     private var observations = Set<AnyCancellable>()
     private let timeout: TimeInterval
+    private let defaults: UserDefaults
     private let makeProbe: @MainActor () -> LocalNetworkChecking
 
-    init(timeout: TimeInterval = 5, observeActivation: Bool = true,
+    init(timeout: TimeInterval = 5, observeActivation: Bool = true, defaults: UserDefaults = .standard,
          makeProbe: @escaping @MainActor () -> LocalNetworkChecking = { LocalNetworkBrowserCheck() }) {
-        self.timeout = max(0.01, timeout); self.makeProbe = makeProbe
+        self.timeout = max(0.01, timeout)
+        self.defaults = defaults
+        self.makeProbe = makeProbe
+        self.status = defaults.bool(forKey: Self.verifiedBrowseKey) ? .previouslyAllowed : .unknown
         if observeActivation {
             NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
                 .sink { [weak self] _ in
                     // Only check while the Permissions surface is visible. Returning
-                    // from Settings starts a NEW generation, not a cached result.
+                    // from Settings starts a fresh check for changes to permission.
                     guard let self, self.active else { return }
                     self.recheck()
                 }.store(in: &observations)
@@ -146,11 +155,12 @@ final class LocalNetworkPermissionMonitor: ObservableObject {
     func recheck(connectionEvidence: (() -> Bool)? = nil) {
         if let connectionEvidence { self.connectionEvidence = connectionEvidence }
         stopProbe(); active = true
-        status = .checking; browserReady = false
+        browserReady = false
         // Fresh receiver reports on an actual LAN stream are stronger evidence
         // than an idle browser. The caller excludes USB, remote relay and stale
         // or pending sessions. Re-evaluated on every check, never a saved grant.
         if self.connectionEvidence() { finish(.connected); return }
+        status = defaults.bool(forKey: Self.verifiedBrowseKey) ? .previouslyAllowed : .checking
         let token = generation
         let probe = makeProbe(); self.probe = probe
         probe.start(state: { [weak self] state in
@@ -180,7 +190,13 @@ final class LocalNetworkPermissionMonitor: ObservableObject {
     func stop() { active = false; stopProbe() }
 
     private func finish(_ value: LocalNetworkStatus) {
-        stopProbe(); status = value
+        stopProbe()
+        switch value {
+        case .allowed, .available: defaults.set(true, forKey: Self.verifiedBrowseKey)
+        case .denied: defaults.removeObject(forKey: Self.verifiedBrowseKey)
+        default: break
+        }
+        status = value
         Log.info("Local Network check: \(value.title) bundle=\(Bundle.main.bundleIdentifier ?? "unknown") path=\(Bundle.main.bundlePath)")
     }
     private func stopProbe() {

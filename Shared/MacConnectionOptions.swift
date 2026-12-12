@@ -21,7 +21,8 @@ struct MacConnectionOption: Identifiable, Equatable {
         var rows = remembered.map { peer -> Self in
             let matches = nearby.filter { key($0.name) == key(peer.name) }
             let unique = matches.count == 1 && remembered.filter { key($0.name) == key(peer.name) }.count == 1
-            if unique { consumed.insert(matches[0].token) }
+            // An old saved name alone cannot identify a new Mac on this network.
+            if unique && available.contains(peer.id) { consumed.insert(matches[0].token) }
             // An approved Mac remains a Connect action while discovery ages or
             // restarts. The intent refreshes signed discovery; a name match
             // must never turn an everyday reconnect into a new pairing flow.

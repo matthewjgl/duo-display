@@ -53,7 +53,7 @@ import SwiftUI
             XCTAssertEqual(snapshot.state(control), .hidden, "\(control)")
         }
         // An old Mac leaves no empty Mac group behind.
-        XCTAssertFalse(SessionPanelLayout.lines(snapshot, columns: 5).joined().contains { $0.group == .mac })
+        XCTAssertFalse(SessionPanelLayout.lines(snapshot, arrangement: .standard, columns: 5).joined().contains { $0.group == .mac })
         for control in [SessionControl.disconnect, .viewOnly, .zoom, .stats, .clipboard, .diagnostics, .help, .settings] {
             XCTAssertNotEqual(snapshot.state(control), .hidden, "\(control)")
         }
@@ -75,7 +75,8 @@ import SwiftUI
         facts.deskMode = true
         XCTAssertEqual(SessionPanelSnapshot(facts).state(.inputMode), .hidden)
         XCTAssertEqual(SessionPanelSnapshot(facts).state(.deskMode), .on)
-        XCTAssertEqual(SessionPanelSnapshot(facts).state(.fitMode), .disabled(reason: "Unavailable in Desk Mode."))
+        XCTAssertEqual(SessionControl.deskMode.caption, "Keyboard & Trackpad")
+        XCTAssertEqual(SessionPanelSnapshot(facts).state(.fitMode), .on, "the deck's video area is what the Mac matches")
     }
 
     func testKeyboardIsDisabledUntilTheMacHasATextField() {
@@ -117,6 +118,41 @@ import SwiftUI
         XCTAssertNil(SessionPanelSnapshot(facts).quality)
     }
 
+    func testApplyMetricsShowsFpsAndLatencyWhenStatsHUDOff() {
+        var perf = PerfStats()
+        perf.fps = 60
+        perf.photonP50 = 24
+        perf.e2eP50 = 19
+        perf.mbps = 5.7
+
+        var facts = SessionPanelFacts()
+        facts.applyMetrics(perf: perf, liveLatencyMs: 0, liveFps: 0, liveActive: false)
+        let snapshot = SessionPanelSnapshot(facts)
+        XCTAssertEqual(snapshot.statsLine, "24 ms · 60 fps · 5.7 Mbps")
+        XCTAssertEqual(snapshot.quality, .excellent)
+
+        // Falls back to e2eP50 on the AVSBDL path where photonP50 is unmeasured.
+        perf.photonP50 = 0
+        facts.applyMetrics(perf: perf, liveLatencyMs: 99, liveFps: 12, liveActive: false)
+        XCTAssertEqual(SessionPanelSnapshot(facts).statsLine, "19 ms · 60 fps · 5.7 Mbps",
+                       "must ignore stale live HUD numbers when the HUD is off")
+    }
+
+    func testApplyMetricsPrefersLiveReadoutWhileStatsHUDIsActive() {
+        var perf = PerfStats()
+        perf.fps = 55
+        perf.photonP50 = 32
+        perf.mbps = 8.4
+
+        var facts = SessionPanelFacts()
+        facts.applyMetrics(perf: perf, liveLatencyMs: 18, liveFps: 60, liveActive: true)
+        XCTAssertEqual(SessionPanelSnapshot(facts).statsLine, "18 ms · 60 fps · 8.4 Mbps")
+
+        // Before the first 250 ms live tick fires, fall back to perf instead of hiding stats.
+        facts.applyMetrics(perf: perf, liveLatencyMs: 0, liveFps: 0, liveActive: true)
+        XCTAssertEqual(SessionPanelSnapshot(facts).statsLine, "32 ms · 55 fps · 8.4 Mbps")
+    }
+
     func testRouteLabelNamesTheLinkAndTheRemotePath() {
         XCTAssertEqual(SessionRouteLabel(phase: .streaming(.wifi), desktopRoute: nil, path: nil).title, "Wi-Fi")
         XCTAssertEqual(SessionRouteLabel(phase: .streaming(.usb), desktopRoute: nil, path: nil).title, "USB")
@@ -148,7 +184,7 @@ import SwiftUI
     func testLayoutKeepsGroupOrderAndFitsColumns() {
         let snapshot = SessionPanelSnapshot(everything)
         for columns in 2...9 {
-            let lines = SessionPanelLayout.lines(snapshot, columns: columns)
+            let lines = SessionPanelLayout.lines(snapshot, arrangement: .standard, columns: columns)
             XCTAssertEqual(lines.joined().map(\.group), SessionControl.Group.allCases)
             XCTAssertEqual(lines.joined().flatMap { $0.rows.joined() }, SessionControl.allCases)
             for line in lines {
@@ -158,6 +194,223 @@ import SwiftUI
                 }
             }
         }
+    }
+
+    // MARK: - Arrangement
+
+    private let standardOrder: [SessionControl.Group: [SessionControl]] = [
+        .session: [.disconnect, .keyboard, .inputMode, .deskMode, .viewOnly],
+        .view: [.displays, .followMouse, .zoom, .fitMode, .privacyScreen, .stats],
+        .tools: [.clipboard, .screenshot, .copyText, .volume],
+        .mac: [.missionControl, .lockMac],
+        .more: [.diagnostics, .help, .settings],
+    ]
+
+    private func order(_ arrangement: SessionPanelArrangement) -> [SessionControl.Group: [SessionControl]] {
+        Dictionary(uniqueKeysWithValues: SessionControl.Group.allCases.map { ($0, arrangement.controls(in: $0)) })
+    }
+
+    func testStandardArrangementIsTodaysOrder() {
+        XCTAssertEqual(order(.standard), standardOrder)
+        XCTAssertTrue(SessionPanelArrangement.standard.isStandard)
+        XCTAssertEqual(SessionPanelArrangement.standard.rawValue,
+                       "session:disconnect,keyboard,inputMode,deskMode,viewOnly;"
+                       + "view:displays,followMouse,zoom,fitMode,privacyScreen,stats;"
+                       + "tools:clipboard,screenshot,copyText,volume;mac:missionControl,lockMac;more:diagnostics,help,settings")
+    }
+
+    func testArrangementRoundTripsThroughText() {
+        var arrangement = SessionPanelArrangement.standard
+        arrangement.move(.disconnect, onto: .stats)
+        arrangement.move(.missionControl, onto: .help)
+        arrangement.move(.lockMac, onto: .settings)
+        XCTAssertFalse(arrangement.isStandard)
+        XCTAssertEqual(SessionPanelArrangement(rawValue: arrangement.rawValue), arrangement)
+        XCTAssertTrue(arrangement.rawValue.contains("mac:;"), "an emptied group is kept as empty")
+        for messy in ["", "nonsense", "view:stats,stats,teleport;session:disconnect", "mac:lockMac;mac:missionControl,lockMac"] {
+            let once = SessionPanelArrangement(rawValue: messy)
+            XCTAssertEqual(SessionPanelArrangement(rawValue: once.rawValue), once, messy)
+            XCTAssertEqual(SessionPanelArrangement(rawValue: once.rawValue).rawValue, once.rawValue, messy)
+        }
+    }
+
+    func testReadingDropsUnknownNamesAndKeepsTheFirstOfARepeat() {
+        var expected = standardOrder
+        expected[.session] = [.keyboard, .disconnect, .inputMode, .deskMode, .viewOnly]
+        let saved = "session:keyboard,teleport,disconnect,inputMode,deskMode,viewOnly,keyboard;"
+            + "view:displays,followMouse,zoom,fitMode,privacyScreen,stats,disconnect;"
+            + "tools:clipboard,screenshot,copyText,volume;mac:missionControl,lockMac;more:diagnostics,help,settings;"
+            + "attic:settings"
+        XCTAssertEqual(order(SessionPanelArrangement(rawValue: saved)), expected)
+    }
+
+    func testReadingPlacesMissingControlsAfterTheirNearestEarlierSibling() {
+        // Zoom is missing. Follow Mouse, its nearest earlier sibling, now lives
+        // in Tools, so Zoom follows Displays, the next earlier one in View.
+        let saved = "session:disconnect,keyboard,inputMode,deskMode,viewOnly;view:fitMode,displays,privacyScreen,stats;"
+            + "tools:followMouse,clipboard,screenshot,copyText,volume;mac:missionControl,lockMac;more:diagnostics,help,settings"
+        let arrangement = SessionPanelArrangement(rawValue: saved)
+        XCTAssertEqual(arrangement.controls(in: .view), [.fitMode, .displays, .zoom, .privacyScreen, .stats])
+        XCTAssertEqual(arrangement.controls(in: .tools), [.followMouse, .clipboard, .screenshot, .copyText, .volume])
+        // A missing control with no earlier sibling in its group starts the group.
+        let noDisplays = SessionPanelArrangement(rawValue: saved.replacingOccurrences(of: "displays,", with: "")
+            .replacingOccurrences(of: "view:fitMode", with: "view:zoom,fitMode"))
+        XCTAssertEqual(noDisplays.controls(in: .view), [.displays, .zoom, .fitMode, .privacyScreen, .stats])
+        // Several new controls keep their default order among themselves.
+        let noMore = SessionPanelArrangement(rawValue: "more:")
+        XCTAssertEqual(noMore, .standard)
+    }
+
+    func testUnreadableTextGivesTheStandardArrangement() {
+        for text in ["", ";;;", "🙃", "session", ":disconnect", "panel:disconnect,keyboard", "session:,,,"] {
+            XCTAssertEqual(SessionPanelArrangement(rawValue: text), .standard, text)
+        }
+    }
+
+    func testMoveWithinAGroup() {
+        var forward = SessionPanelArrangement.standard
+        forward.move(.keyboard, onto: .deskMode)
+        XCTAssertEqual(forward.controls(in: .session), [.disconnect, .inputMode, .deskMode, .keyboard, .viewOnly])
+        var back = SessionPanelArrangement.standard
+        back.move(.viewOnly, onto: .keyboard)
+        XCTAssertEqual(back.controls(in: .session), [.disconnect, .viewOnly, .keyboard, .inputMode, .deskMode])
+        var still = SessionPanelArrangement.standard
+        still.move(.zoom, onto: .zoom)
+        XCTAssertEqual(still, .standard)
+    }
+
+    func testMoveAcrossGroups() {
+        var arrangement = SessionPanelArrangement.standard
+        arrangement.move(.disconnect, onto: .stats)
+        XCTAssertEqual(arrangement.controls(in: .session), [.keyboard, .inputMode, .deskMode, .viewOnly])
+        XCTAssertEqual(arrangement.controls(in: .view), [.displays, .followMouse, .zoom, .fitMode, .privacyScreen, .disconnect, .stats])
+        // Coming back the other way it lands before its target too.
+        arrangement.move(.stats, onto: .keyboard)
+        XCTAssertEqual(arrangement.controls(in: .session), [.stats, .keyboard, .inputMode, .deskMode, .viewOnly])
+    }
+
+    func testWideControlKeepsItsSpanWhereverItMoves() {
+        var arrangement = SessionPanelArrangement.standard
+        arrangement.move(.volume, onto: .keyboard)
+        XCTAssertEqual(arrangement.controls(in: .session), [.disconnect, .volume, .keyboard, .inputMode, .deskMode, .viewOnly])
+        XCTAssertEqual(arrangement.controls(in: .tools), [.clipboard, .screenshot, .copyText])
+        let session = SessionPanelLayout.lines(SessionPanelSnapshot(everything), arrangement: arrangement, columns: 4)
+            .joined().first { $0.group == .session }
+        XCTAssertEqual(session?.rows, [[.disconnect, .volume, .keyboard], [.inputMode, .deskMode, .viewOnly]])
+    }
+
+    func testHiddenControlsKeepTheirPlace() {
+        var facts = everything
+        facts.displays = nil
+        let snapshot = SessionPanelSnapshot(facts)
+        var arrangement = SessionPanelArrangement.standard
+        XCTAssertEqual(snapshot.visible(.view, in: arrangement), [.zoom, .fitMode, .privacyScreen, .stats])
+        arrangement.move(.stats, onto: .zoom)
+        XCTAssertEqual(arrangement.controls(in: .view), [.displays, .followMouse, .stats, .zoom, .fitMode, .privacyScreen])
+        XCTAssertEqual(snapshot.visible(.view, in: arrangement), [.stats, .zoom, .fitMode, .privacyScreen])
+        // Once displays are offered again they show where they always were.
+        XCTAssertEqual(SessionPanelSnapshot(everything).visible(.view, in: arrangement),
+                       [.displays, .followMouse, .stats, .zoom, .fitMode, .privacyScreen])
+    }
+
+    func testMoveEarlierAndLaterStepThroughWhatIsShown() {
+        var facts = everything
+        facts.displays = nil
+        let snapshot = SessionPanelSnapshot(facts)
+        var arrangement = SessionPanelArrangement.standard
+        func shown() -> [SessionControl] { SessionControl.Group.allCases.flatMap { snapshot.visible($0, in: arrangement) } }
+        arrangement.step(.zoom, by: 1, among: shown())
+        XCTAssertEqual(snapshot.visible(.view, in: arrangement), [.fitMode, .zoom, .privacyScreen, .stats])
+        arrangement.step(.zoom, by: -1, among: shown())
+        XCTAssertEqual(snapshot.visible(.view, in: arrangement), [.zoom, .fitMode, .privacyScreen, .stats])
+        // The first shown control of a group steps into the group before it.
+        arrangement.step(.zoom, by: -1, among: shown())
+        XCTAssertEqual(snapshot.visible(.session, in: arrangement), [.disconnect, .keyboard, .inputMode, .deskMode, .zoom, .viewOnly])
+        // Nothing comes before the first control or after the last.
+        let before = arrangement
+        arrangement.step(.disconnect, by: -1, among: shown())
+        arrangement.step(.settings, by: 1, among: shown())
+        XCTAssertEqual(arrangement, before)
+    }
+
+    func testLayoutFollowsACustomArrangement() {
+        var arrangement = SessionPanelArrangement.standard
+        arrangement.move(.missionControl, onto: .diagnostics)
+        arrangement.move(.lockMac, onto: .diagnostics)
+        arrangement.move(.settings, onto: .disconnect)
+        let lines = SessionPanelLayout.lines(SessionPanelSnapshot(everything), arrangement: arrangement, columns: 5)
+        let blocks = lines.joined()
+        XCTAssertEqual(blocks.map(\.group), [.session, .view, .tools, .more], "an emptied group shows no title")
+        XCTAssertEqual(blocks.first?.rows.first, [.settings, .disconnect, .keyboard, .inputMode])
+        XCTAssertEqual(blocks.last?.rows.joined().map { $0 }, [.missionControl, .lockMac, .diagnostics, .help])
+        XCTAssertEqual(Set(blocks.flatMap { $0.rows.joined() }), Set(SessionControl.allCases))
+    }
+
+    // MARK: - Placement and dragging
+
+    /// Every control 87 points tall, titles 14, cells 70 wide.
+    private func frames(_ arrangement: SessionPanelArrangement, columns: Int = 4,
+                        height: (SessionControl) -> CGFloat = { _ in 87 }) -> SessionPanelPlacement {
+        SessionPanelLayout.place(SessionPanelLayout.lines(SessionPanelSnapshot(everything), arrangement: arrangement, columns: columns),
+                                 cell: 70, header: { _ in 14 }, height: height)
+    }
+
+    func testPlacementStacksTitlesRowsAndLines() {
+        // Captions that wrap make Keyboard's row taller than the rest.
+        let placement = frames(.standard) { $0 == .keyboard ? 104 : 87 }
+        XCTAssertEqual(placement.headers[.session], CGRect(x: 0, y: 0, width: 310, height: 14))
+        XCTAssertEqual(placement.controls[.disconnect], CGRect(x: 0, y: 24, width: 70, height: 104))
+        XCTAssertEqual(placement.controls[.inputMode], CGRect(x: 160, y: 24, width: 150, height: 104))
+        XCTAssertEqual(placement.controls[.deskMode], CGRect(x: 0, y: 138, width: 70, height: 87))
+        // The next line starts 20 points below the tallest block of this one.
+        XCTAssertEqual(placement.headers[.view]?.minY, 138 + 87 + 20)
+        XCTAssertEqual(placement.size.width, 310)
+        let last = placement.controls.values.map(\.maxY).max()
+        XCTAssertEqual(placement.size.height, last)
+    }
+
+    func testDropTargetIsTheControlUnderTheFinger() {
+        let frames: [SessionControl: CGRect] = [
+            .disconnect: CGRect(x: 0, y: 0, width: 70, height: 87),
+            .keyboard: CGRect(x: 80, y: 0, width: 70, height: 87),
+            .inputMode: CGRect(x: 160, y: 0, width: 150, height: 87),
+        ]
+        XCTAssertEqual(SessionPanelLayout.control(at: CGPoint(x: 100, y: 40), in: frames, excluding: .disconnect), .keyboard)
+        XCTAssertEqual(SessionPanelLayout.control(at: CGPoint(x: 300, y: 80), in: frames, excluding: .disconnect), .inputMode)
+        XCTAssertNil(SessionPanelLayout.control(at: CGPoint(x: 75, y: 40), in: frames, excluding: .disconnect), "the gap")
+        XCTAssertNil(SessionPanelLayout.control(at: CGPoint(x: 30, y: 40), in: frames, excluding: .disconnect), "its own slot")
+        XCTAssertNil(SessionPanelLayout.control(at: CGPoint(x: 30, y: 120), in: frames, excluding: nil), "below the grid")
+    }
+
+    func testDraggingANarrowControlOverAWideOneDoesNotOscillate() {
+        var arrangement = SessionPanelArrangement.standard
+        let layout: (SessionPanelArrangement) -> [SessionControl: CGRect] = { self.frames($0).controls }
+        var drag = SessionPanelDrag(control: .keyboard)
+        // Keyboard (column 1) is dragged right into Input, the wide control at columns 2 and 3.
+        let intoInput = CGPoint(x: 190, y: 60)
+        XCTAssertTrue(drag.follow(to: intoInput, in: &arrangement, frames: layout))
+        XCTAssertEqual(arrangement.controls(in: .session), [.disconnect, .inputMode, .keyboard, .deskMode, .viewOnly])
+        // Input reflowed left and is still under the finger: holding there,
+        // or wobbling inside it, moves nothing more.
+        for point in [intoInput, CGPoint(x: 195, y: 62), CGPoint(x: 185, y: 58), CGPoint(x: 120, y: 60)] {
+            XCTAssertFalse(drag.follow(to: point, in: &arrangement, frames: layout))
+        }
+        XCTAssertEqual(arrangement.controls(in: .session), [.disconnect, .inputMode, .keyboard, .deskMode, .viewOnly])
+        // Off Input onto Keyboard's own new slot, then back into Input: they trade again.
+        XCTAssertFalse(drag.follow(to: CGPoint(x: 270, y: 60), in: &arrangement, frames: layout))
+        XCTAssertTrue(drag.follow(to: CGPoint(x: 160, y: 60), in: &arrangement, frames: layout))
+        XCTAssertEqual(arrangement.controls(in: .session), [.disconnect, .keyboard, .inputMode, .deskMode, .viewOnly])
+    }
+
+    func testDraggingIntoAnotherGroupMovesThere() throws {
+        var arrangement = SessionPanelArrangement.standard
+        let placement = frames(arrangement)
+        let layout: (SessionPanelArrangement) -> [SessionControl: CGRect] = { self.frames($0).controls }
+        var drag = SessionPanelDrag(control: .disconnect)
+        let stats = try XCTUnwrap(placement.controls[.stats])
+        XCTAssertTrue(drag.follow(to: CGPoint(x: stats.midX, y: stats.midY), in: &arrangement, frames: layout))
+        XCTAssertEqual(arrangement.controls(in: .view).suffix(2), [.disconnect, .stats])
+        XCTAssertFalse(arrangement.controls(in: .session).contains(.disconnect))
     }
 
     // MARK: - macAction wire message
@@ -251,8 +504,47 @@ import SwiftUI
         ]
         for (name, width, height, type, facts, column) in examples {
             let bubble = CGRect(x: width - 48, y: min(height, 678) * 0.68 - 24, width: 48, height: 48)
-            let panel = SessionControlPanel(snapshot: SessionPanelSnapshot(facts), avoiding: bubble,
-                                            perform: { _, _ in }, close: {})
+            let panel = SessionControlPanel(snapshot: SessionPanelSnapshot(facts), arrangement: .constant(.standard),
+                                            avoiding: bubble, perform: { _, _ in }, close: {})
+            let screen = ZStack(alignment: .topLeading) {
+                PreviewDesktop()
+                panel.safeAreaInset(edge: .trailing, spacing: 0) { Color.clear.frame(width: column) }
+                PreviewBubble().position(x: bubble.midX + 5, y: bubble.midY)
+            }
+            try renderHosted(screen.environment(\.dynamicTypeSize, type),
+                             size: CGSize(width: width, height: height), to: root.appendingPathComponent(name + ".png"))
+        }
+    }
+
+    func testArrangingRendersAtDuoSizes() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let root = repo.appendingPathComponent("build/session-panel-arrange-20261209/previews")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var wifi = everything
+        wifi.route = SessionRouteLabel(phase: .streaming(.wifi), desktopRoute: nil, path: nil)
+        wifi.matchMacResolution = nil
+        wifi.privacyScreen = nil
+        wifi.deskMode = nil
+        var custom = SessionPanelArrangement.standard
+        custom.move(.disconnect, onto: .stats)
+        custom.move(.volume, onto: .keyboard)
+        custom.move(.missionControl, onto: .diagnostics)
+        custom.move(.lockMac, onto: .diagnostics)
+        // Disconnect lifted and carried down to the right, over Help.
+        let lifted = SessionPanelEdit.dragging(SessionPanelDrag(control: .disconnect, location: CGPoint(x: 260, y: 300),
+                                                                grab: CGSize(width: 35, height: 32)))
+        let examples: [(String, CGFloat, CGFloat, DynamicTypeSize, SessionPanelArrangement, SessionPanelEdit, CGFloat)] = [
+            ("front-arranging", 466, 678, .large, .standard, .arranging, 86),
+            ("front-custom-idle", 466, 678, .large, custom, .idle, 86),
+            ("front-custom-arranging", 466, 678, .large, custom, .arranging, 86),
+            ("front-mid-drag", 466, 678, .large, .standard, lifted, 86),
+            ("inner-landscape-arranging", 951, 669, .large, custom, .arranging, 0),
+            ("front-accessibility-arranging", 466, 678, .accessibility3, custom, .arranging, 86),
+        ]
+        for (name, width, height, type, arrangement, edit, column) in examples {
+            let bubble = CGRect(x: width - 48, y: min(height, 678) * 0.68 - 24, width: 48, height: 48)
+            let panel = SessionControlPanel(snapshot: SessionPanelSnapshot(wifi), arrangement: .constant(arrangement),
+                                            avoiding: bubble, edit: edit, perform: { _, _ in }, close: {})
             let screen = ZStack(alignment: .topLeading) {
                 PreviewDesktop()
                 panel.safeAreaInset(edge: .trailing, spacing: 0) { Color.clear.frame(width: column) }

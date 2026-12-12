@@ -1,10 +1,9 @@
-// Desk Mode: a laptop-style surface — the Mac desktop above, a persistent
-// hardware-style keyboard in the middle, a dedicated trackpad below.
+// The Control Deck's hardware-style Mac keyboard: key table, modifier/fn
+// state, output and the key views. The deck's layout and toolbar live in
+// ControlDeck.swift.
 //
-// Shared SwiftUI (iOS 15 / macOS 12 floor) so the exact keyboard, toolbar,
-// trackpad chrome and layout plan render in macOS-hosted tests too. No UIKit
-// here; the iOS app supplies the live video and the UIKit trackpad surface.
-// iOS exposes no hinge angle: Desk Mode is always an explicit choice.
+// Shared SwiftUI (iOS 15 / macOS 12 floor) so the exact keyboard renders in
+// macOS-hosted tests too. No UIKit here.
 
 import Foundation
 import CoreGraphics
@@ -21,8 +20,10 @@ struct DeskKey: Identifiable, Equatable {
         /// Letters, digits, punctuation: `base`/`shifted` text, `name` is the
         /// KeyboardPhysicalKey character name used for shortcuts.
         case character(base: String, shifted: String)
-        /// Esc, Tab, arrows, F-keys: KeyboardPhysicalKey named keys.
+        /// Esc, Tab, arrows: KeyboardPhysicalKey named keys.
         case named(String)
+        /// Function row key 1...12: a Mac media key, or F1...F12 with fn.
+        case function(Int)
         case delete, returnKey, space, capsLock, fn
         case modifier(DeskModifier)
     }
@@ -60,7 +61,8 @@ enum DeskKeyboardLayout {
     }
 
     static let functionRow: [DeskKey] = [named("escape", "esc", 1.5, "Escape")]
-        + (1...12).map { named("f\($0)", "F\($0)", 13 / 12, "F\($0)") }
+        + (1...12).map { DeskKey(id: "fk\($0)", role: .function($0), units: 13 / 12, label: "F\($0)",
+                                 symbol: DeskFunctionKey.media[$0]?.symbol, accessibility: "F\($0)") }
 
     static let mainRows: [[DeskKey]] = [
         [ch("`", "~", "Grave accent"), ch("1", "!"), ch("2", "@"), ch("3", "#"), ch("4", "$"), ch("5", "%"),
@@ -91,19 +93,103 @@ enum DeskKeyboardLayout {
         named("down", "", 1, symbol: "arrowtriangle.down.fill", "Down arrow"),
         named("right", "", 1, symbol: "arrowtriangle.right.fill", "Right arrow"))
     static let rowUnits: CGFloat = 14.5
+    static let keySpacing: CGFloat = 5
+}
+
+/// The function row of a Mac laptop. Without fn, keys 1...12 are media,
+/// brightness and system keys; with fn, or on a Mac that cannot post media
+/// keys, they are F1...F12.
+enum DeskFunctionKey {
+    enum Media: Equatable {
+        case system(MacSystemKey), missionControl, spotlight, dictation, focus
+
+        var symbol: String {
+            switch self {
+            case .system(.brightnessDown): return "sun.min"
+            case .system(.brightnessUp): return "sun.max"
+            case .system(.previous): return "backward.fill"
+            case .system(.playPause): return "playpause.fill"
+            case .system(.next): return "forward.fill"
+            case .system(.mute): return "speaker.slash.fill"
+            case .system(.volumeDown): return "speaker.wave.1.fill"
+            case .system(.volumeUp): return "speaker.wave.3.fill"
+            case .missionControl: return "rectangle.3.group"
+            case .spotlight: return "magnifyingglass"
+            case .dictation: return "mic"
+            case .focus: return "moon"
+            }
+        }
+
+        var spoken: String {
+            switch self {
+            case .system(.brightnessDown): return "Brightness down"
+            case .system(.brightnessUp): return "Brightness up"
+            case .system(.previous): return "Previous track"
+            case .system(.playPause): return "Play or pause"
+            case .system(.next): return "Next track"
+            case .system(.mute): return "Mute"
+            case .system(.volumeDown): return "Volume down"
+            case .system(.volumeUp): return "Volume up"
+            case .missionControl: return "Mission Control"
+            case .spotlight: return "Spotlight"
+            case .dictation: return "Dictation"
+            case .focus: return "Focus"
+            }
+        }
+    }
+
+    static let media: [Int: Media] = [
+        1: .system(.brightnessDown), 2: .system(.brightnessUp), 3: .missionControl, 4: .spotlight,
+        5: .dictation, 6: .focus, 7: .system(.previous), 8: .system(.playPause), 9: .system(.next),
+        10: .system(.mute), 11: .system(.volumeDown), 12: .system(.volumeUp)]
+
+    /// The row shows F-labels and sends F-keys.
+    static func showsFunctionKeys(fn: Bool, systemKeys: Bool) -> Bool { fn || !systemKeys }
+
+    static func output(_ number: Int, fn: Bool, systemKeys: Bool, modifiers: [String]) -> DeskKeyOutput {
+        guard !showsFunctionKeys(fn: fn, systemKeys: systemKeys), let media = media[number] else {
+            return .key("f\(number)", modifiers)
+        }
+        switch media {
+        case .system(let key): return .system(key)
+        case .missionControl: return .missionControl
+        case .spotlight: return .key("space", ["command"])
+        case .dictation: return .dictation
+        case .focus: return .key("f6", [])
+        }
+    }
+
+    static func label(_ number: Int, fn: Bool, systemKeys: Bool) -> String {
+        showsFunctionKeys(fn: fn, systemKeys: systemKeys) ? "F\(number)" : media[number]?.spoken ?? "F\(number)"
+    }
 }
 
 // MARK: - Output
 
-/// What one key press asks the Mac to do, through the authenticated keyboard path.
+/// What one key press asks for. Typing outputs travel the authenticated
+/// keyboard path; the rest are Mac system requests or local actions.
 enum DeskKeyOutput: Equatable {
     case text(String)
     case backspace
     case enter
     /// KeyboardPhysicalKey name + canonical modifier names.
     case key(String, [String])
+    /// A Mac media or brightness key (`systemKey`).
+    case system(MacSystemKey)
+    case missionControl
+    /// Start or stop dictation on the phone.
+    case dictation
 
     var needsPhysicalKeys: Bool { if case .key = self { return true }; return false }
+    var needsSystemKeys: Bool { if case .system = self { return true }; return false }
+    /// Needs a Mac field that accepts typing. Dictation types its result.
+    var needsTyping: Bool {
+        switch self {
+        case .text, .backspace, .enter, .key, .dictation: return true
+        case .system, .missionControl: return false
+        }
+    }
+    var repeats: Bool { if case .system(let key) = self { return key.repeats }; return false }
 }
 
 /// Modifier/caps/fn state for the Desk keyboard. A modifier held while another
@@ -142,8 +228,9 @@ struct DeskKeyboardState: Equatable {
     mutating func toggleCaps() { capsLock.toggle() }
 
     /// The output for a non-modifier key with the current state, consuming
-    /// one-shot latches. nil for modifier-like keys.
-    mutating func output(for key: DeskKey) -> DeskKeyOutput? {
+    /// one-shot latches. nil for modifier-like keys. `systemKeys`: the Mac
+    /// posts media keys, so the function row sends them without fn.
+    mutating func output(for key: DeskKey, systemKeys: Bool = false) -> DeskKeyOutput? {
         let mods = active, fn = fnActive
         let names = { (extra: Set<DeskModifier>) -> [String] in
             DeskModifier.allCases.filter { mods.union(extra).contains($0) }.map(\.rawValue)
@@ -165,6 +252,8 @@ struct DeskKeyboardState: Equatable {
             }
         case .named(let name):
             result = .key(fn ? (Self.fnNavigation[name] ?? name) : name, names([]))
+        case .function(let number):
+            result = DeskFunctionKey.output(number, fn: fn, systemKeys: systemKeys, modifiers: names([]))
         case .delete:
             if fn { result = .key("forwardDelete", names([])) }
             else { result = mods.isEmpty ? .backspace : .key("delete", names([])) }
@@ -193,8 +282,10 @@ final class DeskKeyboardController: ObservableObject {
     @Published private(set) var state = DeskKeyboardState()
     /// The Mac admits physical keys (Esc/Tab/arrows/F-keys/shortcuts).
     @Published var physicalKeysSupported = true { didSet { if !physicalKeysSupported { stopRepeat() } } }
+    /// The Mac posts media and brightness keys (`welcome.systemKeys`).
+    @Published var systemKeysSupported = false { didSet { if !systemKeysSupported { stopRepeat() } } }
     /// Typing is possible right now (focus allows it). Losing it stops any repeat.
-    @Published var typingAvailable = true { didSet { if !typingAvailable { stopRepeat() } } }
+    @Published var typingAvailable = true { didSet { if !typingAvailable, repeatOutput?.needsTyping != false { stopRepeat() } } }
     var send: (DeskKeyOutput) -> Bool = { _ in false }
     /// Only for a key the transport accepted, or a local modifier/caps/fn change.
     var feedback: (() -> Void)?
@@ -213,11 +304,11 @@ final class DeskKeyboardController: ObservableObject {
         }
         // Work on a copy: a rejected key must not consume one-shot modifiers.
         var next = state
-        guard let output = next.output(for: key) else { return }
+        guard let output = next.output(for: key, systemKeys: systemKeysSupported) else { return }
         guard emit(output) else { return }
         state = next
         feedback?()
-        if key.repeats { startRepeat(key, output) }
+        if key.repeats || output.repeats { startRepeat(key, output) }
     }
     var isRepeating: Bool { repeatTimer != nil }
 
@@ -250,16 +341,28 @@ final class DeskKeyboardController: ObservableObject {
     /// VoiceOver / accessibility activation: a complete tap.
     func tap(_ key: DeskKey) { press(key); release(key) }
 
-    /// Foreground loss, disconnect, layout change, leaving Desk Mode.
+    /// A one-off output from outside the keys (the deck's toolbar), through
+    /// the same admission. Leaves modifiers and latches alone.
+    @discardableResult
+    func deliver(_ output: DeskKeyOutput) -> Bool {
+        guard emit(output) else { return false }
+        feedback?()
+        return true
+    }
+
+    /// Foreground loss, disconnect, layout change, leaving the deck.
     func reset() { stopRepeat(); state.reset() }
 
-    func blocked(_ output: DeskKeyOutput) -> Bool { output.needsPhysicalKeys && !physicalKeysSupported }
+    func blocked(_ output: DeskKeyOutput) -> Bool {
+        (output.needsPhysicalKeys && !physicalKeysSupported) || (output.needsSystemKeys && !systemKeysSupported)
+    }
 
-    /// The single admission point for the phone side: typing must be available,
-    /// the Mac must support the key, and the transport must accept it.
+    /// The single admission point for the phone side: typing must be available
+    /// for typing outputs, the Mac must support the key, and the transport
+    /// must accept it.
     @discardableResult
     private func emit(_ output: DeskKeyOutput) -> Bool {
-        guard typingAvailable, !blocked(output), send(output) else {
+        guard typingAvailable || !output.needsTyping, !blocked(output), send(output) else {
             stopRepeat(); onRejected?(output); return false
         }
         return true
@@ -281,97 +384,23 @@ final class DeskKeyboardController: ObservableObject {
     deinit { repeatTimer?.invalidate() }
 }
 
-// MARK: - Layout
-
-/// Where the desktop, keyboard and trackpad go. Pure geometry; tested.
-struct DeskLayoutPlan: Equatable {
-    enum Arrangement: Equatable { case stacked, sideBySide }
-    var arrangement: Arrangement
-    var video: CGRect
-    var toolbar: CGRect
-    var keyboard: CGRect
-    var trackpad: CGRect
-    var functionRow: Bool
-    var keyHeight: CGFloat
-
-    static let toolbarHeight: CGFloat = 40
-    static let keySpacing: CGFloat = 5
-    static let minimumKeyHeight: CGFloat = 30
-    static let minimumTrackpadHeight: CGFloat = 96
-
-    /// `size` is the whole window; `insets` the safe area (top, leading, bottom, trailing).
-    static func make(size: CGSize, insets: (top: CGFloat, leading: CGFloat, bottom: CGFloat, trailing: CGFloat),
-                     video: CGSize) -> DeskLayoutPlan {
-        let aspect = video.width > 0 && video.height > 0 && video.width.isFinite && video.height.isFinite
-            ? video.width / video.height : 16.0 / 10.0
-        let area = CGRect(x: insets.leading, y: insets.top,
-                          width: max(0, size.width - insets.leading - insets.trailing),
-                          height: max(0, size.height - insets.top - insets.bottom))
-        let pad: CGFloat = 6
-        let width = max(0, area.width - pad * 2)
-        func keyboardHeight(rows: Int, key: CGFloat, functionRow: Bool) -> CGFloat {
-            let main = CGFloat(rows) * key + CGFloat(rows - 1) * keySpacing
-            return functionRow ? main + key * 0.72 + keySpacing : main
-        }
-        // Phone landscape (compact height): desktop and trackpad side by side
-        // above a full-width keyboard; the desktop keeps its aspect.
-        if size.width > size.height && area.height < 520 {
-            let key = min(40, max(minimumKeyHeight, (area.height * 0.46 - 4 * keySpacing) / 5))
-            let kb = keyboardHeight(rows: 5, key: key, functionRow: false)
-            let topHeight = max(0, area.height - kb - toolbarHeight - pad * 2)
-            let videoWidth = min(topHeight * aspect, area.width * 0.62)
-            let videoRect = CGRect(x: area.minX, y: area.minY, width: videoWidth, height: topHeight)
-            let pad2 = CGRect(x: videoRect.maxX + pad, y: area.minY + pad,
-                              width: max(0, area.maxX - videoRect.maxX - pad * 2), height: max(0, topHeight - pad))
-            let toolbar = CGRect(x: area.minX + pad, y: videoRect.maxY, width: width, height: toolbarHeight)
-            let keyboard = CGRect(x: area.minX + pad, y: toolbar.maxY, width: width, height: kb)
-            return DeskLayoutPlan(arrangement: .sideBySide, video: videoRect, toolbar: toolbar, keyboard: keyboard,
-                                  trackpad: pad2, functionRow: false, keyHeight: key)
-        }
-        // Stacked (portrait phone, iPad, foldables): like a laptop.
-        let functionRow = width >= 600
-        let unit = (width - (DeskKeyboardLayout.rowUnits - 1) * keySpacing) / DeskKeyboardLayout.rowUnits
-        var key = min(54, max(38, unit * 1.05))
-        var kb = keyboardHeight(rows: 5, key: key, functionRow: functionRow)
-        // Never let the keyboard eat the desktop on a short window.
-        let maxKeyboard = area.height * 0.42
-        if kb > maxKeyboard {
-            key = max(minimumKeyHeight, key * maxKeyboard / kb)
-            kb = keyboardHeight(rows: 5, key: key, functionRow: functionRow)
-        }
-        let remaining = max(0, area.height - kb - toolbarHeight - pad * 2)
-        let fitted = area.width / aspect
-        let trackpadHeight = max(minimumTrackpadHeight, min(remaining * 0.45, max(remaining - fitted, minimumTrackpadHeight)))
-        let videoHeight = max(0, remaining - trackpadHeight)
-        let videoRect = CGRect(x: area.minX, y: area.minY, width: area.width, height: videoHeight)
-        let toolbar = CGRect(x: area.minX + pad, y: videoRect.maxY, width: width, height: toolbarHeight)
-        let keyboard = CGRect(x: area.minX + pad, y: toolbar.maxY, width: width, height: kb)
-        // Laptop proportions: a centred pad on wide windows, full width on phones.
-        let padWidth = width >= 600 ? max(320, width * 0.5) : width
-        let trackpad = CGRect(x: area.midX - padWidth / 2, y: keyboard.maxY + pad * 2,
-                              width: padWidth, height: max(0, area.maxY - keyboard.maxY - pad * 3))
-        return DeskLayoutPlan(arrangement: .stacked, video: videoRect, toolbar: toolbar, keyboard: keyboard,
-                              trackpad: trackpad, functionRow: functionRow, keyHeight: key)
-    }
-}
-
 // MARK: - Views
 
-/// The hardware-style keyboard. Keys emit on touch-down like a physical
-/// keyboard; several keys can be pressed at once (hold ⌘, tap C).
+/// The hardware-style keyboard with its function row. Keys emit on
+/// touch-down like a physical keyboard; several keys can be pressed at once
+/// (hold ⌘, tap C).
 struct DeskKeyboardView: View {
     @ObservedObject var controller: DeskKeyboardController
-    let functionRow: Bool
     let keyHeight: CGFloat
+    let functionKeyHeight: CGFloat
+    let appearance: ControlDeckAppearance
 
     var body: some View {
         GeometryReader { geometry in
-            let spacing = DeskLayoutPlan.keySpacing
+            let spacing = DeskKeyboardLayout.keySpacing
             let unit = (geometry.size.width - (DeskKeyboardLayout.rowUnits - 1) * spacing) / DeskKeyboardLayout.rowUnits
             VStack(spacing: spacing) {
-                if functionRow {
-                    row(DeskKeyboardLayout.functionRow, unit: unit, height: keyHeight * 0.72, spacing: spacing)
-                }
+                row(DeskKeyboardLayout.functionRow, unit: unit, height: functionKeyHeight, spacing: spacing)
                 ForEach(0..<DeskKeyboardLayout.mainRows.count, id: \.self) { index in
                     row(DeskKeyboardLayout.mainRows[index], unit: unit, height: keyHeight, spacing: spacing)
                 }
@@ -381,14 +410,13 @@ struct DeskKeyboardView: View {
                 }
             }
         }
-        .frame(height: DeskKeyboardView.height(functionRow: functionRow, keyHeight: keyHeight))
+        .frame(height: DeskKeyboardView.height(keyHeight: keyHeight, functionKeyHeight: functionKeyHeight))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Mac keyboard")
     }
 
-    static func height(functionRow: Bool, keyHeight: CGFloat) -> CGFloat {
-        let s = DeskLayoutPlan.keySpacing
-        return 5 * keyHeight + 4 * s + (functionRow ? keyHeight * 0.72 + s : 0)
+    static func height(keyHeight: CGFloat, functionKeyHeight: CGFloat) -> CGFloat {
+        5 * keyHeight + functionKeyHeight + 5 * DeskKeyboardLayout.keySpacing
     }
 
     private func row(_ keys: [DeskKey], unit: CGFloat, height: CGFloat, spacing: CGFloat) -> some View {
@@ -399,20 +427,21 @@ struct DeskKeyboardView: View {
 
     private func cap(_ key: DeskKey, unit: CGFloat, height: CGFloat, spacing: CGFloat) -> some View {
         DeskKeyCap(key: key, controller: controller,
-                   width: max(0, key.units * unit + (key.units - 1) * spacing), height: height)
+                   width: max(0, key.units * unit + (key.units - 1) * spacing), height: height,
+                   appearance: appearance)
     }
 
-    /// Inverted T: full-height left/right, half-height up/down stacked.
+    /// Inverted T: half-height left/right at the bottom, up/down stacked.
     private func arrowCluster(unit: CGFloat, spacing: CGFloat) -> some View {
         let a = DeskKeyboardLayout.arrows
-        let half = (keyHeight - 2) / 2
+        let half = max(0, (keyHeight - 2) / 2)
         return HStack(spacing: spacing) {
-            DeskKeyCap(key: a.left, controller: controller, width: unit, height: half).frame(height: keyHeight, alignment: .bottom)
+            cap(a.left, unit: unit, height: half, spacing: spacing).frame(height: keyHeight, alignment: .bottom)
             VStack(spacing: 2) {
-                DeskKeyCap(key: a.up, controller: controller, width: unit, height: half)
-                DeskKeyCap(key: a.down, controller: controller, width: unit, height: half)
+                cap(a.up, unit: unit, height: half, spacing: spacing)
+                cap(a.down, unit: unit, height: half, spacing: spacing)
             }
-            DeskKeyCap(key: a.right, controller: controller, width: unit, height: half).frame(height: keyHeight, alignment: .bottom)
+            cap(a.right, unit: unit, height: half, spacing: spacing).frame(height: keyHeight, alignment: .bottom)
         }
     }
 }
@@ -422,6 +451,7 @@ struct DeskKeyCap: View {
     @ObservedObject var controller: DeskKeyboardController
     let width: CGFloat
     let height: CGFloat
+    let appearance: ControlDeckAppearance
     @GestureState private var touching = false
     @State private var down = false
     @Environment(\.colorScheme) private var scheme
@@ -434,143 +464,101 @@ struct DeskKeyCap: View {
         default: return false
         }
     }
-    /// Physical keys a Mac without `keyboardKeys` cannot receive.
+    /// Keys a Mac without `keyboardKeys` (or, for media keys, `systemKeys`) cannot receive.
     private var unavailable: Bool {
         guard !controller.physicalKeysSupported else { return false }
         switch key.role {
-        case .named, .modifier, .fn: return true
+        case .named, .modifier, .fn, .function: return true
         default: return false
         }
     }
-
-    var body: some View {
-        let fill = engaged ? Color.accentColor.opacity(0.85)
-            : down ? Color.primary.opacity(scheme == .dark ? 0.32 : 0.22)
-            : Color.primary.opacity(scheme == .dark ? 0.14 : 0.08)
-        ZStack(alignment: alignment) {
-            RoundedRectangle(cornerRadius: min(7, height * 0.18), style: .continuous).fill(fill)
-            content.foregroundColor(engaged ? .white : .primary)
-                .padding(.horizontal, key.units > 1.2 ? 7 : 2).padding(.vertical, 4)
-        }
-        .frame(width: width, height: height)
-        .opacity(unavailable ? 0.35 : 1)
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0)
-            .updating($touching) { _, state, _ in state = true }
-            .onChanged { _ in if !down { down = true; controller.press(key) } }
-            .onEnded { _ in if down { down = false; controller.release(key) } })
-        // A cancelled touch (system gesture, interruption) never leaves a key down.
-        // onEnded (a lift) already cleared `down`; only a cancellation gets here.
-        .onChange(of: touching) { now in if !now && down { down = false; controller.cancel(key) } }
-        .accessibilityElement()
-        .accessibilityLabel(key.accessibility)
-        .accessibilityAddTraits(engaged ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction { controller.tap(key) }
+    private var functionKeys: Bool {
+        DeskFunctionKey.showsFunctionKeys(fn: controller.state.fnActive, systemKeys: controller.systemKeysSupported)
     }
 
-    private var alignment: Alignment {
-        switch key.role {
-        case .delete: return width < 46 ? .center : .bottomTrailing
-        case .returnKey: return .bottomTrailing
-        case .capsLock: return width < 60 ? .center : .bottomLeading
-        case .named("tab"): return .bottomLeading
-        case .modifier: return width < 52 ? .center : key.id.hasSuffix("R") ? .bottomTrailing : .bottomLeading
-        case .fn: return .bottomLeading
-        default: return .center
+    private var fill: Color {
+        if engaged { return Color.accentColor.opacity(0.85) }
+        if appearance == .classicMac { return Color(white: down ? 0.34 : 0.19) }
+        return down ? Color.primary.opacity(scheme == .dark ? 0.42 : 0.22)
+            : Color.primary.opacity(scheme == .dark ? 0.25 : 0.08)
+    }
+
+    var body: some View {
+        content.foregroundColor(engaged ? .white : .primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .padding(.horizontal, 2).padding(.vertical, min(2, height * 0.10))
+            .frame(width: width, height: height)
+            .clipped()
+            .background {
+                RoundedRectangle(cornerRadius: min(7, height * 0.2), style: .continuous).fill(fill)
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.12), radius: 0, x: 0, y: 1)
+            }
+            .opacity(unavailable ? 0.35 : 1)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($touching) { _, state, _ in state = true }
+                .onChanged { _ in if !down { down = true; controller.press(key) } }
+                .onEnded { _ in if down { down = false; controller.release(key) } })
+            // A cancelled touch (system gesture, interruption) never leaves a key down.
+            // onEnded (a lift) already cleared `down`; only a cancellation gets here.
+            .onChange(of: touching) { now in if !now && down { down = false; controller.cancel(key) } }
+            .accessibilityElement()
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityAddTraits(engaged ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { controller.tap(key) }
+    }
+
+    private var accessibilityLabel: String {
+        if case .function(let number) = key.role {
+            return DeskFunctionKey.label(number, fn: controller.state.fnActive, systemKeys: controller.systemKeysSupported)
         }
+        return key.accessibility
     }
 
     @ViewBuilder private var content: some View {
-        let small = Font.system(size: max(9, min(13, height * 0.27)), weight: .regular)
+        let word = Font.system(size: max(9, min(14, height * 0.3)), weight: .regular)
+        let glyph = Font.system(size: Self.glyphSize(width: width, height: height), weight: .regular)
         switch key.role {
         case .character(let base, let shifted):
+            let shift = controller.state.isOn(.shift)
             if base.first?.isLetter == true {
-                Text(key.label).font(.system(size: max(12, min(22, height * 0.44)), weight: .regular))
+                Text(shift != controller.state.capsLock ? shifted : base).font(glyph)
             } else {
-                VStack(spacing: 0) {
-                    Text(shifted).font(small).opacity(0.7)
-                    Text(base).font(.system(size: max(11, min(18, height * 0.36)), weight: .regular))
-                }
+                Text(shift ? shifted : base).font(glyph)
             }
         case .named(let n) where key.symbol != nil:
-            Image(systemName: key.symbol!).font(.system(size: max(7, min(12, height * 0.45))))
+            Image(systemName: key.symbol!).font(.system(size: Self.arrowSize(width: width, height: height)))
                 .accessibilityHidden(true).id(n)
+        case .function(let number):
+            if functionKeys || key.symbol == nil {
+                Text("F\(number)").font(word).lineLimit(1).minimumScaleFactor(0.6)
+            } else {
+                Image(systemName: key.symbol!).font(.system(size: max(9, min(15, height * 0.48)), weight: .medium))
+                    .accessibilityHidden(true)
+            }
         case .fn:
-            VStack(alignment: .leading, spacing: 0) {
-                Image(systemName: "globe").font(small)
-                Text("fn").font(small)
-            }
-        case .modifier(let m) where width < 52:
-            // Narrow phone keys: the Mac keycap glyph alone, never "opti…".
-            Text(Self.glyph[m] ?? "").font(.system(size: max(13, min(18, height * 0.4))))
+            Image(systemName: "globe").font(glyph).accessibilityHidden(true)
         case .modifier(let m):
-            VStack(alignment: key.id.hasSuffix("R") ? .trailing : .leading, spacing: 0) {
-                if height >= 36 { Text(Self.glyph[m] ?? "").font(small).opacity(0.75) }
-                Text(key.label).font(small).lineLimit(1).minimumScaleFactor(0.6)
-            }
+            Text(Self.glyph[m] ?? "").font(glyph)
         case .delete where width < 46:
-            Text("⌫").font(.system(size: max(13, min(18, height * 0.4))))
+            Text("⌫").font(glyph)
         case .capsLock where width < 60:
-            Text("⇪").font(.system(size: max(13, min(18, height * 0.4))))
+            Text("⇪").font(glyph)
         case .space:
-            EmptyView()
+            Color.clear
         default:
-            Text(key.label).font(small).lineLimit(1).minimumScaleFactor(0.6)
+            Text(key.label).font(word).lineLimit(1).minimumScaleFactor(0.6)
         }
     }
     private static let glyph: [DeskModifier: String] = [.shift: "⇧", .control: "⌃", .option: "⌥", .command: "⌘"]
-}
 
-/// One slim row above the keys: focus status plus the few Desk actions.
-struct DeskToolbar: View {
-    let status: String?
-    let nativeKeyboardEnabled: Bool
-    let privacyAvailable: Bool
-    let privacyOn: Bool
-    let openNativeKeyboard: () -> Void
-    let togglePrivacy: () -> Void
-    let exit: () -> Void
+    /// Letters, digits and modifier glyphs: grow with the key, never wider than a one-unit cap.
+    static func glyphSize(width: CGFloat, height: CGFloat) -> CGFloat { max(10, min(21, height * 0.42, width - 4)) }
 
-    var body: some View {
-        HStack(spacing: 4) {
-            Text(status ?? "")
-                .font(.caption).foregroundColor(.secondary).lineLimit(2).minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityHidden(status == nil)
-            Button(action: openNativeKeyboard) {
-                Image(systemName: "globe").frame(width: 44, height: 40).contentShape(Rectangle())
-            }
-            .disabled(!nativeKeyboardEnabled)
-            .accessibilityLabel("Other languages and emoji")
-            .accessibilityHint("Opens the system keyboard for dictation, emoji and other input sources")
-            if privacyAvailable {
-                Button(action: togglePrivacy) {
-                    Image(systemName: privacyOn ? "eye.slash.fill" : "eye.slash")
-                        .foregroundColor(privacyOn ? .orange : .accentColor)
-                        .frame(width: 44, height: 40).contentShape(Rectangle())
-                }
-                .accessibilityLabel(privacyOn ? "Privacy Screen on" : "Privacy Screen")
-                .accessibilityHint("Black out the Mac’s screens while you keep seeing them here")
-            }
-            Button(action: exit) {
-                Image(systemName: "rectangle.portrait.and.arrow.forward").frame(width: 44, height: 40).contentShape(Rectangle())
-            }
-            .accessibilityLabel("Exit Desk Mode")
-        }
-        .font(.body.weight(.semibold))
-        .buttonStyle(.plain)
-        .foregroundColor(.accentColor)
-    }
-}
-
-/// The trackpad's look: a quiet, laptop-like glass rectangle with no text.
-struct DeskTrackpadChrome: View {
-    @Environment(\.colorScheme) private var scheme
-    var body: some View {
-        RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.05))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(scheme == .dark ? 0.16 : 0.12), lineWidth: 1))
+    /// The arrow triangles in their half-height caps.
+    static func arrowSize(width: CGFloat, height: CGFloat) -> CGFloat {
+        min(height * 0.8, max(8, min(13, height * 0.55, (width - 4) * 0.6)))
     }
 }
 

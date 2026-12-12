@@ -1,5 +1,6 @@
 import XCTest
 import CryptoKit
+import Security
 
 @MainActor
 final class PairingApprovalTests: XCTestCase {
@@ -41,6 +42,53 @@ final class PairingApprovalTests: XCTestCase {
 }
 
 extension PairingApprovalTests {
+    func testReinstallReplacesOnlyTheOrphanedMacKeyAfterBothApprovals() throws {
+        let suite = "SideExtend-reinstall-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let macID = "reinstall-qa-mac", phoneID = "reinstall-qa-phone"
+        let old = SymmetricKey(size: .bits256), new = SymmetricKey(size: .bits256)
+        let other = SymmetricKey(size: .bits256)
+        var keys = [macID: old, "other": other]
+        let material = SecurePairing.Material(key: new, verificationCode: "123456")
+        defaults.set(["other"], forKey: "duo.securePeers.v1")
+        let phone = PairingApprovalCoordinator(ownID: phoneID, alreadyTrusted: { peer in
+            try SecurePairingKeyStore.hasCurrentPairing(peer, defaults: defaults, lookup: { keys[$0] })
+        }, save: { key, peer in
+            keys[peer] = key
+            defaults.set(["other", peer], forKey: "duo.securePeers.v1")
+        })
+        let mac = PairingApprovalCoordinator(ownID: macID, alreadyTrusted: { _ in false }, save: { _, _ in })
+        phone.sendConfirmation = { mac.receiveConfirmation($0) }
+        mac.sendConfirmation = { phone.receiveConfirmation($0) }
+        try phone.begin(peerID: macID, name: "Mac", material: material)
+        phone.cancel()
+        XCTAssertEqual(keys[macID], old)
+        try phone.begin(peerID: macID, name: "Mac", material: material)
+        try mac.begin(peerID: phoneID, name: "New phone install", material: material)
+        phone.approve()
+        XCTAssertEqual(keys[macID], old)
+        mac.approve()
+        XCTAssertEqual(keys[macID], new)
+        XCTAssertEqual(keys["other"], other)
+        XCTAssertThrowsError(try phone.begin(peerID: macID, name: "Mac", material: material))
+        XCTAssertThrowsError(try phone.begin(peerID: "other", name: "Other", material: material))
+    }
+
+    func testKnownPeerWithLockedKeychainStillFailsClosed() throws {
+        let suite = "SideExtend-locked-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["mac"], forKey: "duo.securePeers.v1")
+        XCTAssertThrowsError(try SecurePairingKeyStore.hasCurrentPairing("mac", defaults: defaults) { _ in
+            throw SecurePairingKeyStore.StoreError.keychain(errSecInteractionNotAllowed)
+        })
+        XCTAssertFalse(try SecurePairingKeyStore.hasCurrentPairing("mac", defaults: defaults) { _ in nil })
+        XCTAssertFalse(try SecurePairingKeyStore.hasCurrentPairing("mac", defaults: defaults) { _ in
+            throw SecurePairingKeyStore.StoreError.invalidKey
+        })
+    }
+
     func testExistingTrustedIdentityCannotSilentlyReplaceItsKey() throws {
         var saves = 0
         let coordinator = PairingApprovalCoordinator(ownID: "self", alreadyTrusted: { $0 == "trusted" }, save: { _, _ in saves += 1 })

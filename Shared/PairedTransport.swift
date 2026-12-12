@@ -40,6 +40,9 @@ enum PairedTransport {
         // Match the low-latency service class already used by cable/legacy
         // streams, without changing routing, interface choice or TLS admission.
         parameters.serviceClass = .interactiveVideo
+        // Also reach the peer over Apple peer-to-peer Wi-Fi (AWDL) when the access
+        // point isolates clients. TLS-PSK still admits only the paired device.
+        parameters.includePeerToPeer = true
         return parameters
     }
 }

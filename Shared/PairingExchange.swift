@@ -6,13 +6,17 @@ import CryptoKit
 /// A matching code must be explicitly approved on both app interfaces.
 @MainActor
 final class PairingExchange {
-    enum ExchangeError: LocalizedError {
+    enum ExchangeError: LocalizedError, Equatable {
         case invalidMessage, disconnected, timeout, unsupportedVersion, unreachable
+        case localNetworkDenied, pairingPortClosed, approvalExpired
         var errorDescription: String? {
             switch self {
-            case .unreachable: return "Couldn’t reach the Mac on this network. Check that both devices are on the same Wi-Fi and that the Mac’s firewall isn’t blocking SideExtend."
+            case .unreachable: return "Couldn’t reach the Mac on this network. Keep both apps open on the same local network and refresh Nearby Macs."
+            case .localNetworkDenied: return "Local Network access denied on this device. Allow SideExtend in Settings and retry nearby pairing."
+            case .pairingPortClosed: return "The Mac’s pairing port is closed. On the Mac, open SideExtend → Devices, enable visibility, then refresh Nearby Macs or scan the current nearby QR code."
             case .unsupportedVersion: return "Update SideExtend on both devices to pair securely. Existing trusted devices can still reconnect."
             case .timeout: return "Pairing timed out. Keep both apps open and try again."
+            case .approvalExpired: return "Pairing approval expired. Try again and approve the matching code on both devices."
             case .invalidMessage: return "Pairing verification failed. Cancel on both devices and try again on a trusted network."
             case .disconnected: return "Pairing interrupted or declined. Try Pair & Connect again."
             }
@@ -25,6 +29,7 @@ final class PairingExchange {
     /// QR first pairing: the peer's commitment was obtained out of band (the
     /// scanned code), so any other committed key is refused before reveal.
     private let expectedPeerCommitment: Data?
+    private var expectedNearbyPeerID: String?
     private let initiator: Bool
     private let ownID: String
     private let name: String
@@ -72,9 +77,19 @@ final class PairingExchange {
         self.ownID = ownID; self.name = PairingV2.displayName(name); self.initiator = initiator
     }
 
-    func start(timeout: TimeInterval = 60) {
+    /// A refused port and a reported local-network policy denial are conclusive for
+    /// this address. Other waiting states can recover as the network comes up.
+    static func nearbyDialError(_ error: NWError, reason: NWPath.UnsatisfiedReason?) -> ExchangeError? {
+        if reason == .localNetworkDenied || DiscoveryGuidance.isPolicyDenied(error) { return .localNetworkDenied }
+        if case .posix(.ECONNREFUSED) = error { return .pairingPortClosed }
+        return nil
+    }
+
+    func start(timeout: TimeInterval = 60, nearby: Bool = false, expectedNearbyPeerID: String? = nil,
+               connectionTimeout: TimeInterval = 10) {
         guard !started else { return }
         started = true
+        self.expectedNearbyPeerID = expectedNearbyPeerID
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
                 guard let self, self.active else { return }
@@ -96,7 +111,18 @@ final class PairingExchange {
                                    "commitment": commitment.base64EncodedString()])
                         self.receiveHeader()
                     } catch { self.fail(ExchangeError.invalidMessage) }
-                case .failed(let error): self.fail(error)
+                case .waiting(let error):
+                    if nearby, !self.reachedPeer,
+                       let cause = Self.nearbyDialError(error, reason: self.connection.currentPath?.unsatisfiedReason) {
+                        self.fail(cause)
+                    }
+                case .failed(let error):
+                    if nearby, !self.reachedPeer,
+                       let cause = Self.nearbyDialError(error, reason: self.connection.currentPath?.unsatisfiedReason) {
+                        self.fail(cause)
+                    } else {
+                        self.fail(error)
+                    }
                 case .cancelled: self.fail(ExchangeError.disconnected)
                 default: break
                 }
@@ -105,13 +131,15 @@ final class PairingExchange {
         expiry = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(max(0.1, min(timeout, 120)) * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self?.fail(ExchangeError.timeout)
+            guard let self else { return }
+            self.fail(self.began ? ExchangeError.approvalExpired : ExchangeError.timeout)
         }
         // Opening the link can take a few seconds on Wi-Fi; a Mac that never answers is unreachable.
         connectDeadline = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(max(0.1, min(connectionTimeout, 10)) * 1_000_000_000))
             guard !Task.isCancelled, let self, !self.reachedPeer else { return }
-            self.fail(ExchangeError.unreachable)
+            self.fail(nearby && self.connection.currentPath?.unsatisfiedReason == .localNetworkDenied
+                      ? ExchangeError.localNetworkDenied : ExchangeError.unreachable)
         }
         connection.start(queue: .main)
     }
@@ -188,6 +216,7 @@ final class PairingExchange {
                   let peerName = object["name"] as? String else { throw ExchangeError.invalidMessage }
             let opening = PairingV2.Opening(id: id, name: peerName, initiator: role, publicKey: bytes, nonce: peerNonce)
             do { try opening.verify(commitment) } catch { throw ExchangeError.invalidMessage }
+            if let expectedNearbyPeerID, id != expectedNearbyPeerID { throw ExchangeError.invalidMessage }
             let derived = try PairingV2.derive(privateKey: privateKey, own: ownOpening, peer: opening)
             try coordinator.begin(peerID: id, name: peerName, material: derived)
             material = derived; peerID = id; began = true

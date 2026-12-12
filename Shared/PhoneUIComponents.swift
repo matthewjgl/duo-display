@@ -283,6 +283,7 @@ enum PhoneErrorCopy {
     static func summary(_ detail:String) -> String {
         let value = detail.lowercased()
         // The Mac's own specific guidance must not collapse into the generic line.
+        if value.contains("turn on allow remote control") || value.contains("allow this phone under devices") { return detail }
         if value.contains("phone discovery is still pending") {
             return "Your Mac can’t see this iPhone’s display service yet. Update SideExtend on the Mac, keep both apps open, then try again."
         }
@@ -297,8 +298,18 @@ enum PhoneErrorCopy {
         if value.contains("update sideextend on both devices") { return "Update SideExtend on both devices to pair securely." }
         if value.contains("already paired") { return "Already paired. Use Connect, or forget the pairing on both devices to pair again." }
         if value.contains("pairing verification failed") { return "Codes couldn’t be verified. Cancel on both devices and try again." }
-        if value.contains("policy denied") || value.contains("policydenied") || value.contains("local network access denied") { return "Local discovery is blocked. Check Local Network access in Settings." }
+        if value.contains("pairing port is closed") {
+            return "The Mac closed its pairing port. Open Devices on the Mac, enable visibility, then refresh Nearby Macs or scan the current nearby QR code."
+        }
+        if value.contains("policy denied") || value.contains("policydenied") || value.contains("local network access denied") || value.contains("ios denied local-network discovery") {
+            return "Local discovery is blocked. Check Local Network access in Settings."
+        }
+        if value.hasPrefix("network discovery is temporarily unavailable") || value.hasPrefix("discovery did not become ready") {
+            return "Local discovery is unavailable. Check the network and refresh Nearby Macs."
+        }
         if value.contains("rejected") || value.contains("not approved") { return "Pairing wasn’t approved. You can try again." }
+        if value.hasPrefix("pairing approval expired") || value.hasPrefix("pairing timed out") ||
+            value.hasPrefix("pairing interrupted or declined") { return detail }
         if value.contains("couldn’t reach the mac") { return "Couldn’t reach your Mac over Wi-Fi. Check that both are on the same network, or connect a USB cable." }
         if value.contains("timed out") || value.contains("timeout") || value.contains("expired") { return "Your Mac didn’t respond. Keep it awake and try again." }
         return "Couldn’t connect. Try again or check Diagnostics."

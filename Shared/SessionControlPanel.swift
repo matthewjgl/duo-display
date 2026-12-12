@@ -29,6 +29,8 @@ enum SessionControl: String, CaseIterable, Identifiable {
 
     var id: Self { self }
 
+    /// The group the control starts in. `SessionPanelArrangement` owns where
+    /// it actually sits.
     var group: Group {
         switch self {
         case .disconnect, .keyboard, .inputMode, .deskMode, .viewOnly: return .session
@@ -58,12 +60,12 @@ enum SessionControl: String, CaseIterable, Identifiable {
         case .disconnect: return "Disconnect"
         case .keyboard: return "Keyboard"
         case .inputMode: return "Input"
-        case .deskMode: return "Desk Mode"
+        case .deskMode: return "Keyboard & Trackpad"
         case .viewOnly: return "View Only"
         case .displays: return "Displays"
         case .followMouse: return "Follow Mouse"
         case .zoom: return "Zoom"
-        case .fitMode: return "Match Mac"
+        case .fitMode: return "Fit Desktop"
         case .privacyScreen: return "Privacy"
         case .stats: return "Stats"
         case .clipboard: return "Clipboard"
@@ -83,7 +85,7 @@ enum SessionControl: String, CaseIterable, Identifiable {
         case .disconnect: return "rectangle.portrait.and.arrow.right"
         case .keyboard: return "keyboard"
         case .inputMode: return PhoneInputMode.trackpad.panelSymbol
-        case .deskMode: return "rectangle.split.1x2"
+        case .deskMode: return "laptopcomputer"
         case .viewOnly: return "hand.raised.slash"
         case .displays: return "display.2"
         case .followMouse: return "cursorarrow.motionlines"
@@ -107,7 +109,7 @@ enum SessionControl: String, CaseIterable, Identifiable {
         switch self {
         case .inputMode: return "Input mode"
         case .viewOnly: return "View only"
-        case .fitMode: return "Match Mac resolution"
+        case .fitMode: return "Fit desktop to this device"
         case .privacyScreen: return "Privacy Screen"
         case .stats: return "On-screen stats"
         case .clipboard: return "Clipboard sync"
@@ -122,12 +124,12 @@ enum SessionControl: String, CaseIterable, Identifiable {
         case .disconnect: return "Asks before ending this session."
         case .keyboard: return "Shows or hides the keyboard for the selected Mac field."
         case .inputMode: return "Switches between Trackpad and Touch."
-        case .deskMode: return "Shows the desktop above a keyboard and trackpad."
+        case .deskMode: return "Shows a Mac keyboard or trackpad below the screen."
         case .viewOnly: return "Stops touches from reaching your Mac until you turn it off."
         case .displays: return "Chooses which Mac display to show."
         case .followMouse: return "Shows whichever display has the pointer."
         case .zoom: return "Zooms in around the pointer, 1.5, 2 and 3 times, then back to fit."
-        case .fitMode: return "Uses a compatible Mac resolution to show more of the desktop."
+        case .fitMode: return "Resizes the desktop and turns on Privacy Screen on compatible Macs."
         case .privacyScreen: return "Blacks out the Mac’s screens while you keep seeing them here."
         case .stats: return "Shows latency and frame rate on the screen."
         case .clipboard: return "Shares copied text and images with your Mac."
@@ -278,7 +280,8 @@ struct SessionPanelFacts: Equatable {
     var keyboard: Keyboard?
     var trackpadSupported = false
     var inputMode = PhoneInputMode.touch
-    /// nil: this device is not in a posture that offers Desk Mode.
+    /// The Control Deck ("Keyboard & Trackpad"). nil: not offered in this
+    /// session and window shape.
     var deskMode: Bool?
     var viewOnly = false
     /// nil: there is no display to choose.
@@ -295,6 +298,19 @@ struct SessionPanelFacts: Equatable {
     var frameCapture = false
     var macActions: Set<MacAction> = []
     var disconnecting = false
+
+    /// Fills header latency, frame rate, and throughput. Prefers the ~4 Hz
+    /// `live` readout while the corner Stats HUD is active; otherwise reads the
+    /// always-on 1 Hz `perf` snapshot so latency, FPS, and signal quality still
+    /// show when the HUD is off.
+    mutating func applyMetrics(perf: PerfStats, liveLatencyMs: Double, liveFps: Int, liveActive: Bool) {
+        let perfLatency = perf.photonP50 > 0 ? perf.photonP50 : perf.e2eP50
+        let chosenLatency = liveActive && liveLatencyMs.isFinite && liveLatencyMs > 0 ? liveLatencyMs : perfLatency
+        let chosenFps = liveActive && liveFps > 0 ? liveFps : perf.fps
+        latencyMs = chosenLatency.isFinite && chosenLatency > 0 ? chosenLatency : nil
+        fps = chosenFps > 0 ? chosenFps : nil
+        mbps = perf.mbps.isFinite && perf.mbps > 0 ? perf.mbps : nil
+    }
 }
 
 /// Everything the panel renders: the header values and one state per control.
@@ -330,8 +346,9 @@ struct SessionPanelSnapshot: Equatable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    func visible(_ group: SessionControl.Group) -> [SessionControl] {
-        SessionControl.allCases.filter { $0.group == group && state($0) != .hidden }
+    /// The controls the panel shows in `group`, in arranged order.
+    func visible(_ group: SessionControl.Group, in arrangement: SessionPanelArrangement) -> [SessionControl] {
+        arrangement.controls(in: group).filter { state($0) != .hidden }
     }
 
     /// What VoiceOver reads as the control's value.
@@ -367,8 +384,7 @@ struct SessionPanelSnapshot: Equatable {
         case .followMouse: return toggle(facts.displays?.follow)
         case .zoom: return .value(SessionZoom.label(facts.zoom), active: facts.zoom > 1.01)
         case .fitMode:
-            guard let match = facts.matchMacResolution else { return .hidden }
-            return facts.deskMode == true ? .disabled(reason: "Unavailable in Desk Mode.") : toggle(match)
+            return toggle(facts.matchMacResolution)
         case .privacyScreen: return toggle(facts.privacyScreen)
         case .stats: return toggle(facts.stats)
         case .clipboard: return toggle(facts.clipboardSync)
@@ -412,11 +428,12 @@ enum SessionPanelLayout {
 
     /// Groups in order, each packed into rows, flowed into lines on one grid:
     /// a short group sits beside the next when both fit.
-    static func lines(_ snapshot: SessionPanelSnapshot, columns: Int) -> [[SessionPanelBlock]] {
+    static func lines(_ snapshot: SessionPanelSnapshot, arrangement: SessionPanelArrangement,
+                      columns: Int) -> [[SessionPanelBlock]] {
         var lines: [[SessionPanelBlock]] = []
         var used = 0
         for group in SessionControl.Group.allCases {
-            let controls = snapshot.visible(group)
+            let controls = snapshot.visible(group, in: arrangement)
             guard !controls.isEmpty else { continue }
             var rows: [[SessionControl]] = [[]]
             var filled = 0
@@ -465,17 +482,32 @@ enum SessionPanelLayout {
 // MARK: - View
 
 /// The in-session panel: one screen of round controls over the blurred
-/// stream. Presentational only: it shows `snapshot` and reports what is used.
+/// stream. Presentational: it shows `snapshot`, reports what is used, and
+/// writes rearrangements through `arrangement`.
 struct SessionControlPanel: View {
     let snapshot: SessionPanelSnapshot
+    @Binding var arrangement: SessionPanelArrangement
     /// The session bubble's tap area in global coordinates. It stays above
     /// the panel, so content keeps clear of it.
     var avoiding: CGRect?
     let perform: (SessionControl, SessionControlInput) -> Void
     let close: () -> Void
 
+    @State private var edit: SessionPanelEdit
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    /// `edit` is for previews; the live panel always opens idle.
+    init(snapshot: SessionPanelSnapshot, arrangement: Binding<SessionPanelArrangement>, avoiding: CGRect? = nil,
+         edit: SessionPanelEdit = .idle,
+         perform: @escaping (SessionControl, SessionControlInput) -> Void, close: @escaping () -> Void) {
+        self.snapshot = snapshot
+        _arrangement = arrangement
+        self.avoiding = avoiding
+        _edit = State(initialValue: edit)
+        self.perform = perform
+        self.close = close
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -504,17 +536,27 @@ struct SessionControlPanel: View {
                 }
                 .padding(insets)
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .center)
-                // Empty space between and around the controls closes the panel.
-                .background(Color.clear.contentShape(Rectangle()).onTapGesture(perform: close))
+                // Empty space between and around the controls ends
+                // arranging, or closes the panel.
+                .background(Color.clear.contentShape(Rectangle()).onTapGesture(perform: tapOutside))
             }
+            .modifier(SessionPanelScrollLock(locked: edit.drag != nil))
         }
         .background(backdrop)
         .foregroundColor(.white)
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape, close)
+        .accessibilityAction(.escape, tapOutside)
         .accessibilityIdentifier("session-panel")
+    }
+
+    private func tapOutside() {
+        if edit.isIdle {
+            close()
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) { edit = .idle }
+        }
     }
 
     private var backdrop: some View {
@@ -528,7 +570,7 @@ struct SessionControlPanel: View {
         }
         .ignoresSafeArea()
         .contentShape(Rectangle())
-        .onTapGesture(perform: close)
+        .onTapGesture(perform: tapOutside)
         .accessibilityHidden(true)
     }
 
@@ -560,19 +602,44 @@ struct SessionControlPanel: View {
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
-            Button(action: close) {
-                Image(systemName: "xmark")
+            Button(action: edit.isIdle ? close : tapOutside) {
+                Image(systemName: edit.isIdle ? "xmark" : "checkmark")
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(PhoneHomeStyle.icon)
+                    .foregroundColor(edit.isIdle ? PhoneHomeStyle.icon : .white)
                     .frame(width: 44, height: 44)
-                    .background(Circle().fill(PhoneHomeStyle.card))
-                    .overlay(Circle().strokeBorder(PhoneHomeStyle.buttonBorder, lineWidth: 1))
+                    .background(Circle().fill(edit.isIdle ? PhoneHomeStyle.card : PhoneHomeStyle.accent))
+                    .overlay(Circle().strokeBorder(PhoneHomeStyle.buttonBorder, lineWidth: edit.isIdle ? 1 : 0))
                     .contentShape(Circle())
             }
             .buttonStyle(SessionPanelPressStyle())
-            .accessibilityLabel("Close session controls")
-            .accessibilityIdentifier("session-panel-close")
+            .accessibilityLabel(edit.isIdle ? "Close session controls" : "Done")
+            .accessibilityHint(edit.isIdle ? "" : "Keeps this arrangement.")
+            .accessibilityIdentifier(edit.isIdle ? "session-panel-close" : "session-panel-done")
+            // Under Done and outside the layout, so it never moves the grid
+            // while a control is being dragged.
+            .overlay(alignment: .topTrailing) {
+                if !edit.isIdle && !arrangement.isStandard { reset.offset(y: 44 + 8).transition(.opacity) }
+            }
         }
+    }
+
+    private var reset: some View {
+        Button {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { arrangement = .standard }
+        } label: {
+            // A fixed size keeps it within Done's column at every text size.
+            Text("Reset")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(PhoneHomeStyle.icon)
+                .frame(width: 56, height: 30)
+                .background(Capsule().fill(PhoneHomeStyle.card))
+                .overlay(Capsule().strokeBorder(PhoneHomeStyle.buttonBorder, lineWidth: 1))
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SessionPanelPressStyle())
+        .accessibilityHint("Puts every control back in its original place.")
+        .accessibilityIdentifier("session-panel-reset")
     }
 
     @ViewBuilder private var details: some View {
@@ -597,47 +664,26 @@ struct SessionControlPanel: View {
         .foregroundColor(PhoneHomeStyle.secondary)
     }
 
-    // MARK: Grid
-
     private func grid(columns: Int, cell: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            ForEach(Array(SessionPanelLayout.lines(snapshot, columns: columns).enumerated()), id: \.offset) { _, line in
-                HStack(alignment: .top, spacing: SessionPanelLayout.gap) {
-                    ForEach(line, id: \.group) { block in
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(block.group.title)
-                                .textCase(.uppercase)
-                                .font(.panel(.caption2, weight: .semibold, size: textSize))
-                                .foregroundColor(PhoneHomeStyle.tertiary)
-                                .accessibilityAddTraits(.isHeader)
-                            ForEach(Array(block.rows.enumerated()), id: \.offset) { _, row in
-                                HStack(alignment: .top, spacing: SessionPanelLayout.gap) {
-                                    ForEach(row) { control in item(control, cell: cell) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        SessionPanelGrid(snapshot: snapshot, arrangement: $arrangement, edit: $edit,
+                         columns: columns, cell: cell, perform: perform)
     }
+}
 
-    @ViewBuilder private func item(_ control: SessionControl, cell: CGFloat) -> some View {
-        let state = snapshot.state(control)
-        let width = control.span == 2 ? cell * 2 + SessionPanelLayout.gap : cell
-        switch state {
-        case .mode(let mode):
-            SessionInputModePill(mode: mode, width: width) { perform(control, .mode($0)) }
-        case .level(let level):
-            SessionVolumePill(level: level, width: width) { perform(control, .level($0)) }
-        default:
-            SessionControlButton(control: control, state: state, width: width,
-                                 value: snapshot.accessibilityValue(control)) { perform(control, .tap) }
+/// Keeps the page still while a control is lifted, where the OS allows it.
+private struct SessionPanelScrollLock: ViewModifier {
+    let locked: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, macOS 13.0, *) {
+            content.scrollDisabled(locked)
+        } else {
+            content
         }
     }
 }
 
-private struct SessionControlButton: View {
+struct SessionControlButton: View {
     let control: SessionControl
     let state: SessionControlState
     let width: CGFloat
@@ -694,7 +740,7 @@ private struct SessionControlButton: View {
 
 /// Trackpad and Touch as one two-segment pill. One VoiceOver element that
 /// switches on activate or adjust.
-private struct SessionInputModePill: View {
+struct SessionInputModePill: View {
     let mode: PhoneInputMode
     let width: CGFloat
     let choose: (PhoneInputMode) -> Void
@@ -749,7 +795,7 @@ private struct SessionInputModePill: View {
 
 /// The stream's sound level on this device as a wide pill that fills from
 /// the left. Drag or tap to set it; VoiceOver adjusts it in tenths.
-private struct SessionVolumePill: View {
+struct SessionVolumePill: View {
     let level: Double
     let width: CGFloat
     let set: (Double) -> Void
@@ -823,19 +869,21 @@ private struct SessionQualityBars: View {
     }
 }
 
-private struct SessionPanelPressStyle: ButtonStyle {
+struct SessionPanelPressStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.sessionPanelArranging) private var arranging
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.38)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.95 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+        let pressed = configuration.isPressed && !arranging
+        return configuration.label
+            .opacity(enabled ? (pressed ? 0.7 : 1) : 0.38)
+            .scaleEffect(pressed && !reduceMotion ? 0.95 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressed)
     }
 }
 
-private extension Font {
+extension Font {
     /// An iOS text style, scaled by Dynamic Type on iOS. The macOS preview
     /// renders scale the iPhone's point sizes by the same steps.
     static func panel(_ style: Font.TextStyle, weight: Font.Weight, size: DynamicTypeSize) -> Font {

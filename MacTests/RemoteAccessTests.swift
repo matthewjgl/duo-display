@@ -38,6 +38,48 @@ final class RemoteAccessTests: XCTestCase {
         XCTAssertTrue(TrustedConnections.sameKey(desktop, original))
     }
 
+    func testSessionTransportReachesPeerToPeerWiFiWithoutDroppingTLS() {
+        for mode in [RemoteAccess.Mode.desktop, .trackpad] {
+            let p = RemoteAccess.transportParameters(pairingKey: pairKey, identity: "phone:mac", session: Self.session, mode: mode)
+            XCTAssertTrue(p.includePeerToPeer, "\(mode) must reach the peer over AWDL when the AP isolates clients")
+            XCTAssertTrue(p.defaultProtocolStack.applicationProtocols.contains { $0 is NWProtocolTLS.Options }, "\(mode) stays TLS-PSK")
+        }
+    }
+
+    @MainActor
+    func testAdvertisedPeerToPeerStreamAcceptsThePairedSession() async throws {
+        let identity = "peer-to-peer-test"
+        let nonce = RemoteSignal.freshNonce()
+        let receiver = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(), deviceKind: "iPhone",
+                                      fallbackServiceName: "Peer-to-peer test")
+        defer { receiver.stop() }
+        let listening = expectation(description: "secure listener ready")
+        var port: NWEndpoint.Port?
+        try receiver.startPairedStream(key: pairKey, identity: identity, onReady: { value in
+            port = value
+            listening.fulfill()
+        }, remote: true, remoteSession: nonce, advertisePeerToPeer: true)
+        await fulfillment(of: [listening], timeout: 5)
+        let address = NWEndpoint.hostPort(host: "127.0.0.1", port: try XCTUnwrap(port))
+        XCTAssertEqual(RemoteAccess.localStreamEndpoint(peer: address, session: nonce, advertised: true,
+                                                        interfaceName: "en0"), address)
+        XCTAssertEqual(RemoteAccess.localStreamEndpoint(peer: address, session: nonce, advertised: false,
+                                                        interfaceName: "awdl0"), address)
+
+        let endpoint = RemoteAccess.localStreamEndpoint(peer: address, session: nonce, advertised: true, interfaceName: "awdl0")
+        guard case .service = endpoint else { return XCTFail("peer-to-peer control must select the advertised stream") }
+        let mac = NWConnection(to: endpoint, using: RemoteAccess.transportParameters(
+            pairingKey: pairKey, identity: identity, session: nonce))
+        defer { mac.cancel() }
+        let connected = expectation(description: "established the session TLS over Bonjour")
+        mac.stateUpdateHandler = { state in if case .ready = state { connected.fulfill() } }
+        mac.start(queue: .main)
+        await fulfillment(of: [connected], timeout: 10)
+        let tls = try XCTUnwrap(mac.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata)
+        XCTAssertEqual(sec_protocol_metadata_get_negotiated_tls_ciphersuite(tls.securityProtocolMetadata).rawValue,
+                       RemoteAccess.cipherSuite)
+    }
+
     func testPublicRelayRequiresValidatedOuterTLSAndOnlyLoopbackIsPlain() {
         func usesTLS(_ p: NWParameters) -> Bool {
             p.defaultProtocolStack.applicationProtocols.contains { $0 is NWProtocolTLS.Options }
@@ -92,6 +134,7 @@ final class RemoteAccessTests: XCTestCase {
         XCTAssertFalse(sealed.contains("phone-1"), "identities are not visible to the service")
         let opened = try RemoteSignal.open(sealed, keys: keys, route: keys.macRoute, expectFrom: "phone-1", expectTo: "mac-1", replay: &guardState, now: now + 5)
         XCTAssertEqual(opened.kind, .connect); XCTAssertEqual(opened.candidates, ["10.0.0.2:5000"])
+        XCTAssertFalse(opened.requiresTailscale)
         XCTAssertThrowsError(try RemoteSignal.open(sealed, keys: keys, route: keys.macRoute, expectFrom: "phone-1", expectTo: "mac-1", replay: &guardState, now: now + 6)) {
             XCTAssertEqual($0 as? RemoteSignal.Failure, .replayed)
         }
@@ -114,6 +157,25 @@ final class RemoteAccessTests: XCTestCase {
         var bytes = Data(base64Encoded: sealed)!; bytes[bytes.count - 1] ^= 1
         XCTAssertThrowsError(try RemoteSignal.open(bytes.base64EncodedString(), keys: keys, route: keys.macRoute, expectFrom: "phone-1", expectTo: "mac-1", replay: &fresh, now: now))
         XCTAssertThrowsError(try RemoteSignal.open(String(repeating: "A", count: 9000), keys: keys, route: keys.macRoute, expectFrom: "phone-1", expectTo: "mac-1", replay: &fresh, now: now))
+    }
+
+    func testTailscaleRequirementIsCarriedInTheSealedRequest() throws {
+        let keys = RemoteAccess.Keys(pairingKey: pairKey)
+        let now = 1_800_000_000.0
+        var request = connect(now)
+        request.requiresTailscale = true
+        request.candidates = ["100.64.0.1:5000"]
+        let sealed = try request.seal(keys: keys, route: keys.macRoute)
+        var replay = RemoteReplayGuard()
+        XCTAssertEqual(try RemoteSignal.open(sealed, keys: keys, route: keys.macRoute, expectFrom: "phone-1",
+                                              expectTo: "mac-1", replay: &replay, now: now), request)
+    }
+
+    func testTailnetListenerCandidatesRequireNumericVPNAddresses() {
+        XCTAssertNil(RemoteAccessClient.tailnetListenerHost(from: ["127.0.0.1:9", "100.128.0.1:9", "192.168.1.9:9",
+                                                                   "wss://100.64.0.1/v1/relay", "[fd7a:115c:a1e0:fake::1]:9"]))
+        XCTAssertEqual(RemoteAccessClient.tailnetListenerHost(from: ["[FD7A:115C:A1E0::1]:9"]), "FD7A:115C:A1E0::1")
+        XCTAssertEqual(RemoteAccessClient.tailnetListenerHost(from: ["[fd7a:115c:a1e0::1]:9", "100.127.255.255:9"]), "100.127.255.255")
     }
 
     // MARK: QR invitation
@@ -146,7 +208,7 @@ final class RemoteAccessTests: XCTestCase {
     // MARK: Source switching order (review item 1) and gate (item 2)
 
     func testSequencerSerializesCoalescesAndIgnoresStaleCompletions() {
-        var s = DisplaySourceSequencer(confirmed: 1)
+        var s = ViewSourceSequencer<DisplayViewID>(confirmed: 1)
         XCTAssertNil(s.request(1), "already showing")
         XCTAssertEqual(s.request(2), 2)
         XCTAssertNil(s.request(3)); XCTAssertNil(s.request(4)); XCTAssertEqual(s.pending, 4, "newest request wins")
@@ -161,7 +223,7 @@ final class RemoteAccessTests: XCTestCase {
     }
 
     func testSequencerRevertsOnceOnFailureAndHonoursPendingAfterFailure() {
-        var s = DisplaySourceSequencer(confirmed: 1)
+        var s = ViewSourceSequencer<DisplayViewID>(confirmed: 1)
         XCTAssertEqual(s.request(2), 2)
         XCTAssertEqual(s.finish(2, success: false), 1, "re-apply the verified source")
         XCTAssertTrue(s.reverting)
@@ -171,7 +233,7 @@ final class RemoteAccessTests: XCTestCase {
         XCTAssertEqual(s.finish(3, success: false), 2, "a pending user choice takes precedence over revert")
         XCTAssertEqual(s.finish(2, success: true), nil); XCTAssertEqual(s.confirmed, 2)
         s.reset(confirmed: 9)
-        XCTAssertEqual(s, DisplaySourceSequencer(confirmed: 9), "capture restart discards in-flight work")
+        XCTAssertEqual(s, ViewSourceSequencer<DisplayViewID>(confirmed: 9), "capture restart discards in-flight work")
         XCTAssertNil(s.request(9)); XCTAssertEqual(s.request(9, force: true), 9, "forced refit of the same display")
     }
 

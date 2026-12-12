@@ -101,9 +101,8 @@ final class VersionGate: ObservableObject {
         let named = message.replacingOccurrences(of: "OpenDisplay", with: "SideExtend", options: .caseInsensitive)
             .replacingOccurrences(of: "Open Display", with: "SideExtend", options: .caseInsensitive)
             .replacingOccurrences(of: "Duo Display", with: "SideExtend", options: .caseInsensitive)
-        // Older Macs phrase this as an App Store update; route the copy to
-        // wherever updateURL actually points.
-        return named.replacingOccurrences(of: "the App Store", with: AppStore.updateSourceName)
+        let otherSource = AppStore.isPubliclyAvailable ? "TestFlight" : "the App Store"
+        return named.replacingOccurrences(of: otherSource, with: AppStore.updateSourceName)
     }
 
     private func recompute() {

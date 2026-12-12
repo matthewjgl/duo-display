@@ -9,6 +9,7 @@ struct RemoteConnectionStage: View {
     enum Progress {
         case connecting(RemoteAccessClient.Stage)
         case reconnecting
+        case waitingForMacWake
     }
 
     let name: String
@@ -17,6 +18,11 @@ struct RemoteConnectionStage: View {
     let progress: Progress
     let compact: Bool
     let cancel: () -> Void
+
+    private var connectionTitle: String {
+        if mode == .trackpad { return route.map { "Trackpad · \($0.title)" } ?? "Trackpad" }
+        return route?.title ?? (mode == .secondDisplay ? "Second Display" : "Control Desktop")
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -33,8 +39,7 @@ struct RemoteConnectionStage: View {
                             .font(.title2.bold())
                             .multilineTextAlignment(.center)
                             .accessibilityAddTraits(.isHeader)
-                        Label(mode == .trackpad ? "Trackpad · Wi-Fi" : route?.title ?? (mode == .secondDisplay ? "Second Display" : "Control Desktop"),
-                              systemImage: mode == .trackpad ? "rectangle" : route?.symbol ?? "display")
+                        Label(connectionTitle, systemImage: route?.symbol ?? (mode == .trackpad ? "rectangle" : "display"))
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
@@ -50,10 +55,14 @@ struct RemoteConnectionStage: View {
                                         detail: stage == .request && route == .usb ? "Waiting for a response over USB." : nil)
                             Divider().padding(.leading, 42)
                             progressRow(mode == .trackpad ? "Start Trackpad" : "Start secure video", position: 2, current: current)
-                        case .reconnecting:
+                        case .reconnecting, .waitingForMacWake:
                             HStack(spacing: 10) {
                                 ProgressView().tint(Color.accentColor).accessibilityHidden(true)
-                                Text("Reconnecting…").font(.subheadline)
+                                if case .waitingForMacWake = progress {
+                                    Text("Waiting for your Mac to wake…").font(.subheadline)
+                                } else {
+                                    Text("Reconnecting…").font(.subheadline)
+                                }
                             }
                             .padding(14)
                         }
@@ -131,11 +140,12 @@ struct RemoteConnectionBackground: View {
 /// clients and owns the availability checks and sheets behind its controls.
 struct PhoneDevicesSection<Footer: View>: View {
     @ObservedObject var receiver: StreamReceiver
+    let refreshScreenPreview: (String) async -> MacPreviewRefreshResult
     let localBusy: Bool
     let previewScene: String?
     let localAlerts: [String]
     let acceptsQuickConnect: Bool
-    @Binding var showScanner: Bool
+    @Binding var pairingEntryMode: PairingEntryMode?
     let openSettings: () -> Void
     let openSupport: () -> Void
     let startSecondDisplay: (TrustedPeerRegistry.Record) -> Void
@@ -149,7 +159,18 @@ struct PhoneDevicesSection<Footer: View>: View {
     @AppStorage("deviceName") private var deviceName = ""
     @AppStorage("duo.selectedPairedMac") private var selectedMacID = ""
     @AppStorage(PhoneHomeSnapshot.throughputKey) private var lastThroughputMbps = 0.0
-    @State private var pendingScan: String?
+    @AppStorage(PhoneHomeLayout.defaultsKey) private var storedHomeLayout = ""
+    @AppStorage(MacHomeWidgetState.showScreenKey) private var screenPreviewsOn = false
+    @State private var screenPicture: (peer: String, picture: MacScreenPicture)?
+    /// The one running refresh. A Mac or setting change drops it, so its
+    /// result can no longer show.
+    @State private var previewRequest: (peer: String, id: UUID)?
+    @State private var previewFailure: (peer: String, failure: MacWidgetSnapshot.Failure)?
+    /// The Mac whose previews the person just turned on from Home; the
+    /// setting change refreshes it once.
+    @State private var turnedOnPreviewsFor: String?
+    @State private var showConnectionDetails = false
+    @State private var pendingPairing: PairingEntry?
     @State private var routeMac: TrustedPeerRegistry.Record?
     @State private var choosingMac = false
     @State private var showAlerts = false
@@ -167,6 +188,7 @@ struct PhoneDevicesSection<Footer: View>: View {
         if let previewScene {
             if previewScene == "empty" { return [] }
             let name = previewScene == "long-name" ? "Matthew’s studio MacBook Pro with a very long device name" : "Matthew’s MacBook Pro"
+            if previewScene == "two-macs" { return [.init(id: "fixture-mac", name: name), .init(id: "fixture-mac-2", name: "Studio Mac mini")] }
             return [.init(id: "fixture-mac", name: name)]
         }
         #endif
@@ -182,17 +204,31 @@ struct PhoneDevicesSection<Footer: View>: View {
         return quickConnectRequests.pending
     }
 
-    var body: some View {
-        PhoneHomeDashboard(snapshot: snapshot, logo: Image("AppLogo"), canConnect: canConnect, actions: actions) {
-            statusCard
-            if let status = client.pairingStatus {
-                PhoneHomeCard {
-                    Label(status, systemImage: "qrcode.viewfinder").font(.subheadline)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            footer
+    /// Each layout draws the same snapshot and calls the same actions, so
+    /// switching changes only the presentation.
+    @ViewBuilder private var home: some View {
+        switch PhoneHomeLayout(stored: storedHomeLayout) {
+        case .studio:
+            PhoneHomeStudio(snapshot: snapshot, preview: screenPreview, logo: Image("AppLogo"), canConnect: canConnect,
+                            actions: actions) { homeFooter }
+        case .classic:
+            PhoneHomeDashboard(snapshot: snapshot, logo: Image("AppLogo"), canConnect: canConnect, actions: actions) { homeFooter }
         }
+    }
+
+    @ViewBuilder private var homeFooter: some View {
+        statusCard
+        if let status = client.pairingStatus {
+            PhoneHomeCard {
+                Label(status, systemImage: "qrcode.viewfinder").font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        footer
+    }
+
+    var body: some View {
+        home
         .task(id: scenePhase) {
             guard previewScene == nil else { return }
             guard scenePhase == .active else {
@@ -231,8 +267,18 @@ struct PhoneDevicesSection<Footer: View>: View {
         .onChange(of: trusted.macs) { _ in
             if previewScene == nil && scenePhase == .active { client.refreshAvailability() }
         }
-        .onAppear(perform: updateWidget)
-        .onChange(of: selectedMac) { _ in updateWidget() }
+        .onAppear {
+            updateWidget()
+            loadScreenPicture()
+        }
+        .onChange(of: selectedMac) { _ in
+            dropPreviewRequest()
+            turnedOnPreviewsFor = nil
+            updateWidget()
+            loadScreenPicture()
+        }
+        .onChange(of: screenPreviewsOn, perform: screenPreviewsChanged)
+        .onReceive(NotificationCenter.default.publisher(for: .macScreenPreviewChanged)) { _ in loadScreenPicture() }
         .onChange(of: client.widgetChecks) { _ in updateWidget() }
         .onChange(of: client.remoteMacIDs) { _ in updateWidget() }
         .onOpenURL(perform: connectFromWidget)
@@ -242,13 +288,14 @@ struct PhoneDevicesSection<Footer: View>: View {
                 shortcutNeedsPairing = true
                 return
             }
-            connectBest(to: mac, wifi: .notChecked)
+            connectBest(to: mac)
         }
         .alert("Pair a Mac to use Quick Connect", isPresented: $shortcutNeedsPairing) {
-            Button("Add Mac") { showScanner = true }
+            Button("Add Mac") { pairingEntryMode = .scan }
             Button("Cancel", role: .cancel) {}
         }
         .onChange(of: scenePhase) { phase in
+            if phase != .active { phoneLink = nil }
             if phase == .background { cancelQuickConnect() }
         }
         .onDisappear {
@@ -274,23 +321,11 @@ struct PhoneDevicesSection<Footer: View>: View {
                 }
             }
         }
-        .sheet(isPresented: $showScanner, onDismiss: {
-            guard let text = pendingScan else { return }
-            pendingScan = nil
-            let name = deviceName.isEmpty ? UIDevice.current.name : deviceName
-            guard previewScene == nil else { return }
-            // A nearby pairing code from Devices on the Mac dials the Mac directly over Wi-Fi.
-            if let invite = LocalPairingInvite(text) {
-                let local = LocalPairingInvite.hosts(fromCandidates: RemoteAccessClient.localCandidates(port: 0))
-                _ = PairingDiscovery.shared.pair(invite: invite, name: PhoneName.current().name, localAddresses: local) { [receiver] peer in
-                    TrustedConnections.shared.rememberDirectHosts(invite.hosts, for: peer)
-                    _ = TrustedConnections.shared.connectAfterPairing(peer, receiver: receiver)
-                }
-                return
+        .sheet(item: $pairingEntryMode, onDismiss: startPendingPairing) { mode in
+            PairingEntrySheet(mode: mode) { entry in
+                pendingPairing = entry
+                pairingEntryMode = nil
             }
-            client.pair(scanned: text, deviceName: name)
-        }) {
-            PairingScannerSheet { text in pendingScan = text; showScanner = false }
         }
         .sheet(isPresented: $choosingMac) {
             PhoneMacPicker(macs: macs, selectedID: selectedMac?.id, enabled: canConnect) { id in
@@ -300,13 +335,35 @@ struct PhoneDevicesSection<Footer: View>: View {
             }
             .modifier(DesktopRouteSheetSizing())
         }
+        .sheet(isPresented: $showConnectionDetails) {
+            if let mac = selectedMac {
+                PhoneConnectionDetailsSheet(snapshot: snapshot, routes: routes(for: mac),
+                                            macs: macs, selectedID: mac.id, canConnect: canConnect,
+                                            connect: { route in
+                                                showConnectionDetails = false
+                                                connectDesktop(route, to: mac)
+                                            },
+                                            select: { id in
+                                                selectedMacID = id
+                                                client.clearFailure()
+                                            })
+                .task {
+                    guard previewScene == nil else { return }
+                    while !Task.isCancelled {
+                        if scenePhase == .active { client.refreshAvailability() }
+                        do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                    }
+                }
+            }
+        }
         .sheet(isPresented: $showAlerts) {
             PhoneAlertsSheet(alerts: snapshot.alerts).modifier(DesktopRouteSheetSizing())
         }
         #if DEBUG
         .fullScreenCover(isPresented: $previewTrackpad) {
             if let mac = selectedMac {
-                TrackpadWorkspace(name: mac.name, receiver: receiver, inputEnabled: false, previewOnly: true) {
+                TrackpadWorkspace(name: mac.name, receiver: receiver, inputEnabled: false, previewOnly: true,
+                                  route: previewScene == "remote" ? .awayFromHome : .wifi) {
                     previewTrackpad = false
                 }
             }
@@ -327,14 +384,123 @@ struct PhoneDevicesSection<Footer: View>: View {
 
     private var actions: PhoneHomeActions {
         PhoneHomeActions(openAlerts: { showAlerts = true },
-                         addMac: { showScanner = true },
+                         addMac: { pairingEntryMode = .scan },
+                         enterPairingCode: { pairingEntryMode = .code },
                          openSettings: openSettings,
                          selectMac: { choosingMac = true },
                          quickConnect: connectFromDashboard,
                          openTrackpad: openTrackpad,
                          perform: perform,
                          openRoutes: { routeMac = selectedMac },
-                         openSupport: openSupport)
+                         openSupport: openSupport,
+                         refreshPreview: refreshPreview,
+                         turnOnPreviews: turnOnPreviews,
+                         openDetails: { if selectedMac != nil { showConnectionDetails = true } })
+    }
+
+    // MARK: Screen preview
+
+    /// Off shows no picture, refresh or failure, whatever is still loaded.
+    private var screenPreview: PhoneHomeScreenPreview {
+        guard screenPreviewsOn, let peer = selectedMac?.id else { return PhoneHomeScreenPreview(previewsOn: screenPreviewsOn) }
+        return PhoneHomeScreenPreview(picture: screenPicture.flatMap { $0.peer == peer ? $0.picture : nil },
+                                      refreshing: previewRequest?.peer == peer,
+                                      failure: previewFailure.flatMap { $0.peer == peer ? $0.failure : nil },
+                                      previewsOn: true)
+    }
+
+    private func dropPreviewRequest() {
+        previewRequest = nil
+        previewFailure = nil
+    }
+
+    /// The person confirmed in Studio. Saving the setting starts the refresh
+    /// in `screenPreviewsChanged`, after older results are dropped.
+    private func turnOnPreviews() {
+        guard !screenPreviewsOn, let peer = selectedMac?.id else { return }
+        turnedOnPreviewsFor = peer
+        screenPreviewsOn = true
+    }
+
+    /// Home or Settings changed the setting. Nothing from before the change
+    /// may show, and the widgets follow it at once.
+    private func screenPreviewsChanged(_ on: Bool) {
+        dropPreviewRequest()
+        MacWidgetStore.shared.setScreenPreviews(on)
+        loadScreenPicture()
+        let requested = turnedOnPreviewsFor
+        turnedOnPreviewsFor = nil
+        if on, let requested, requested == selectedMac?.id { refreshPreview() }
+    }
+
+    /// Reads the stored picture, and only the selected Mac's.
+    private func loadScreenPicture() {
+        guard let peer = selectedMac?.id, let picture = MacWidgetStore.shared.picture(for: peer) else {
+            screenPicture = nil
+            return
+        }
+        screenPicture = (peer, picture)
+    }
+
+    /// One request at a time. The picture and its time change only when the
+    /// request succeeds for the Mac that is still selected.
+    private func refreshPreview() {
+        guard screenPreviewsOn, let peer = selectedMac?.id, previewRequest == nil else { return }
+        let id = UUID()
+        previewRequest = (peer, id)
+        Task { @MainActor in
+            let result = await requestScreenPreview(for: peer)
+            guard previewRequest?.id == id else { return }
+            previewRequest = nil
+            switch result {
+            case .updated, .current: previewFailure = nil
+            case .busy, .cancelled: break
+            case .failed(let failure): previewFailure = (peer, failure)
+            }
+            loadScreenPicture()
+        }
+    }
+
+    private func requestScreenPreview(for peer: String) async -> MacPreviewRefreshResult {
+        #if DEBUG
+        if let previewScene {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard MacWidgetStore.shared.screenPreviewsOn else {
+                return .failed(.init("Turn on Show Mac screen previews in SideExtend Settings.", kind: .previewsOff))
+            }
+            if previewScene == "preview-fail" {
+                return .failed(.init("Keep SideExtend open on your Mac and connect both devices to the same local network.",
+                                     kind: .unreachable))
+            }
+            if previewScene == "preview-mac-off" {
+                return .failed(.init("On your Mac, turn on Remote Control and Allow widget snapshots in SideExtend."))
+            }
+            MacWidgetStore.shared.writeFixture(macID: peer, name: selectedMac?.name ?? "", picture: true)
+            return .updated
+        }
+        #endif
+        return await refreshScreenPreview(peer)
+    }
+
+    private func startPendingPairing() {
+        guard let entry = pendingPairing else { return }
+        pendingPairing = nil
+        guard previewScene == nil else { return }
+        switch entry {
+        case .local(let invite):
+            let local = LocalPairingInvite.hosts(fromCandidates: RemoteAccessClient.localCandidates(port: 0, scope: .nearbyPairing))
+            PairingDiscovery.shared.pair(invite: invite, name: PhoneName.current().name, localAddresses: local) { [receiver] peer, contactedHost in
+                var hosts = invite.hosts
+                if let contactedHost {
+                    hosts.removeAll { $0 == contactedHost }
+                    hosts.insert(contactedHost, at: 0)
+                }
+                TrustedConnections.shared.rememberDirectHosts(hosts, for: peer)
+                _ = TrustedConnections.shared.connectAfterPairing(peer, receiver: receiver)
+            }
+        case .remote(let text):
+            client.pair(scanned: text, deviceName: deviceName.isEmpty ? UIDevice.current.name : deviceName)
+        }
     }
 
     /// Each desktop tile tries exactly its own route, ready or not, as the
@@ -359,8 +525,25 @@ struct PhoneDevicesSection<Footer: View>: View {
                 home.ready.insert(action)
             }
         }
-        // Second Display uses the verified nearby Mac or its relay, never USB.
-        if routes.contains(where: { $0.available && $0.route != .usb }) { home.ready.insert(.secondDisplay) }
+        for status in routes where !status.available {
+            if let action = PhoneHomeSnapshot.Action.allCases.first(where: { $0.desktopRoute == status.route }) {
+                home.unavailable[action] = status.summary
+            }
+        }
+        // Second Display and Trackpad use the verified nearby Mac or its relay, never USB.
+        let wireless = routes.filter { $0.route != .usb }
+        if wireless.contains(where: \.available) {
+            home.ready.insert(.secondDisplay)
+        } else {
+            let reason = wireless.contains(where: \.checking) ? "Checking…" : "Mac not reachable"
+            home.unavailable[.secondDisplay] = reason
+            home.trackpadUnavailable = reason
+        }
+        if let session = activeSession {
+            home.session = session
+        } else if quickConnect != nil {
+            home.session = .connecting(nil)
+        }
         let presence: PhoneHomeSnapshot.Presence = routes.contains(where: \.available) ? .online
             : routes.contains(where: \.checking) ? .checking : .offline
         let reported = client.macStatus[mac.id]
@@ -382,13 +565,37 @@ struct PhoneDevicesSection<Footer: View>: View {
         return home
     }
 
+    /// The selected Mac's session, if it has one.
+    private var activeSession: PhoneHomeSnapshot.Session? {
+        #if DEBUG
+        if previewScene == "connected" { return .connected(.wifi) }
+        if previewScene == "connecting" { return .connecting(.wifi) }
+        #endif
+        guard let mac = selectedMac, client.activeMacID == mac.id else { return nil }
+        switch displayedPhase {
+        case .connecting, .reconnecting: return .connecting(client.activeRoute)
+        case .connected: return .connected(client.activeRoute)
+        case .idle, .failed: return nil
+        }
+    }
+
     private var alerts: [String] {
         var items = localAlerts
-        if case .failed(let message) = client.phase { items.append(message) }
+        if case .failed(let message, _) = displayedPhase { items.append(message) }
         if let failure = trusted.discoveryFailure { items.append(failure) }
         if let status = client.pairingStatus { items.append(status) }
         var seen = Set<String>()
         return items.filter { seen.insert($0).inserted }
+    }
+
+    private var displayedPhase: RemoteAccessClient.Phase {
+        #if DEBUG
+        if previewScene == "wifi-no-video" {
+            return .failed("The Mac accepted the connection, but the desktop stream didn’t start. Try again.",
+                           wifiCode: .streamDidNotStart)
+        }
+        #endif
+        return client.phase
     }
 
     @ViewBuilder private var statusCard: some View {
@@ -402,11 +609,17 @@ struct PhoneDevicesSection<Footer: View>: View {
     }
 
     @ViewBuilder private var sessionStatusCard: some View {
-        switch client.phase {
+        switch displayedPhase {
         case .connecting(let name, let stage):
-            progress("\(name): \(stage.rawValue)") { client.cancel() }
+            if client.waitingForMacWake {
+                progress("Waiting for \(name) to wake…") { client.cancel() }
+            } else if client.isRecoveringConnection {
+                progress("Reconnecting to \(name)…") { client.cancel() }
+            } else {
+                progress("\(name): \(stage.rawValue)") { client.cancel() }
+            }
         case .reconnecting(let name):
-            progress("Reconnecting to \(name)…") { client.cancel() }
+            progress(client.waitingForMacWake ? "Waiting for \(name) to wake…" : "Reconnecting to \(name)…") { client.cancel() }
         case .connected(let name):
             PhoneHomeCard {
                 if let route = client.activeRoute {
@@ -415,10 +628,26 @@ struct PhoneDevicesSection<Footer: View>: View {
                     Label("Connected to \(name)", systemImage: "display").font(.subheadline)
                 }
             }
-        case .failed(let message):
+        case .failed(let message, let wifiCode):
             PhoneHomeCard {
-                Label(message, systemImage: "exclamationmark.triangle.fill").font(.subheadline)
-                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(message, systemImage: "exclamationmark.triangle.fill").font(.subheadline)
+                        .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    if let wifiCode {
+                        Text("Support code: \(wifiCode.rawValue)")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    if let mac = selectedMac, mac.id == client.failedWiFiMacID, client.availability[mac.id] == .online {
+                        Button {
+                            connectDesktop(.awayFromHome, to: mac)
+                        } label: {
+                            Label("Connect with Away from Home", systemImage: DesktopConnectionRoute.awayFromHome.symbol)
+                                .frame(minHeight: 44)
+                        }
+                        .disabled(!canConnect)
+                    }
+                }
             }
         default: EmptyView()
         }
@@ -460,13 +689,20 @@ struct PhoneDevicesSection<Footer: View>: View {
         #if DEBUG
         if previewScene != nil { previewTrackpad = true; return }
         #endif
-        client.connect(macID: mac.id, name: mac.name, receiver: receiver, mode: .trackpad, route: .wifi)
+        client.connectTrackpad(macID: mac.id, name: mac.name, receiver: receiver)
     }
 
     private func updateWidget() {
         #if DEBUG
-        if previewScene != nil {
-            MacWidgetStore.shared.writeFixture(macID: selectedMac?.id, name: selectedMac?.name ?? "")
+        if previewScene == "previews-off" {
+            MacWidgetStore.shared.writePreviewsOffFixture(macID: selectedMac?.id, name: selectedMac?.name ?? "")
+            return
+        }
+        if let previewScene {
+            // Only the first fixture Mac starts with a picture, so switching
+            // Macs shows that pictures never follow the selection.
+            MacWidgetStore.shared.writeFixture(macID: selectedMac?.id, name: selectedMac?.name ?? "",
+                                               picture: selectedMac?.id == "fixture-mac" && previewScene != "preview-missing")
             return
         }
         #endif
@@ -489,7 +725,7 @@ struct PhoneDevicesSection<Footer: View>: View {
         case .connect(let route): connectDesktop(route, to: mac)
         case .secondDisplay: perform(.secondDisplay)
         case .trackpad: openTrackpad()
-        case .connectBest: connectBest(to: mac, wifi: state.reading(.wifi, at: .now))
+        case .connectBest: connectBest(to: mac)
         }
     }
 
@@ -500,20 +736,18 @@ struct PhoneDevicesSection<Footer: View>: View {
 
     private func connectFromDashboard() {
         guard canConnect, let mac = selectedMac else { return }
-        connectBest(to: mac, wifi: .notChecked)
+        connectBest(to: mac)
     }
 
-    /// One route for Quick Connect, decided by `MacHomeWidgetState.connectBest`.
-    /// Cable proof arrives only with the app in front and a cold launch has no
-    /// LAN answer yet, so the decision may wait briefly, with the Wi-Fi check
-    /// on screen. The chosen route is the only one tried.
-    private func connectBest(to mac: TrustedPeerRegistry.Record, wifi: MacHomeWidgetState.Reading) {
+    /// Cable proof arrives only with the app in front. Allow time for it
+    /// before starting the first connection attempt.
+    private func connectBest(to mac: TrustedPeerRegistry.Record) {
         #if DEBUG
         if previewScene != nil {
             let decision = MacHomeWidgetState.connectBest(
                 elapsed: 0, cableVerified: choice(.usb, mac: mac).available, mayHaveCable: false,
-                lanProof: choice(.wifi, mac: mac).available ? .positive : .negative,
-                wifi: wifi, relayConfigured: choice(.awayFromHome, mac: mac).available, phone: .unknown)
+                cellularOnly: !choice(.wifi, mac: mac).available,
+                relayConfigured: choice(.awayFromHome, mac: mac).available)
             if case .route(let route) = decision {
                 connectDesktop(route, to: mac)
             }
@@ -524,25 +758,27 @@ struct PhoneDevicesSection<Footer: View>: View {
         UIDevice.current.isBatteryMonitoringEnabled = true
         let mayHaveCable = UIDevice.current.batteryState != .unplugged
         if mayHaveCable { client.startCableAvailability() }
-        func decide() -> MacHomeWidgetState.ConnectDecision {
-            let lan: MacHomeWidgetState.LANProof
-            switch client.localAvailability[mac.id] {
-            case .local: lan = .positive
-            case .unavailable: lan = .negative
-            default: lan = .unknown
-            }
-            return MacHomeWidgetState.connectBest(
-                elapsed: ProcessInfo.processInfo.systemUptime - start, cableVerified: client.cableAvailability(for: mac.id) == .local,
-                mayHaveCable: mayHaveCable, lanProof: lan, wifi: wifi, relayConfigured: client.server(for: mac.id) != nil,
-                phone: phoneLink == nil ? .unknown : phoneLink == .cellular ? .cellularOnly : .local)
+        func decide(checkCable: Bool = true) -> MacHomeWidgetState.ConnectDecision {
+            MacHomeWidgetState.connectBest(
+                elapsed: ProcessInfo.processInfo.systemUptime - start,
+                cableVerified: checkCable && client.cableAvailability(for: mac.id) == .local,
+                mayHaveCable: checkCable && mayHaveCable,
+                cellularOnly: phoneLink == .cellular && client.localAvailability[mac.id] != .local,
+                relayConfigured: client.server(for: mac.id) != nil)
         }
-        if case .route(let route) = decide() { return connectDesktop(route, to: mac) }
+        func connect(_ route: DesktopConnectionRoute) {
+            guard canConnect, selectedMac?.id == mac.id else { return }
+            routeMac = nil
+            client.connectQuickly(macID: mac.id, name: mac.name, receiver: receiver, startingWith: route,
+                                  tryWiFiAfterUSB: decide(checkCable: false) != .route(.awayFromHome))
+        }
+        if case .route(let route) = decide() { return connect(route) }
         let task = Task { @MainActor in
             while true {
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
                 guard case .route(let route) = decide() else { continue }
                 quickConnect = nil
-                if selectedMac?.id == mac.id { connectDesktop(route, to: mac) }
+                connect(route)
                 return
             }
         }
@@ -564,7 +800,7 @@ struct PhoneDevicesSection<Footer: View>: View {
             if let previewScene, !["long-name", "remote", "offline"].contains(previewScene) {
                 state = .local
             } else {
-                state = trusted.result(for: mac.id) == nil ? nil : (client.localAvailability[mac.id] ?? .checking)
+                state = client.localAvailability[mac.id] ?? (trusted.hasLocalEndpoint(for: mac.id) ? .checking : nil)
             }
             if let failure = trusted.discoveryFailure {
                 missing = .unavailable(summary: "Discovery unavailable", detail: failure)
@@ -626,6 +862,88 @@ private struct PhoneDesktopRoutePicker: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             }
         }
+    }
+}
+
+/// Studio's Connection Details: what is known about the selected Mac's
+/// connection, each route to connect with, and the other paired Macs.
+private struct PhoneConnectionDetailsSheet: View {
+    let snapshot: PhoneHomeSnapshot
+    let routes: [DesktopRouteStatus]
+    let macs: [TrustedPeerRegistry.Record]
+    let selectedID: String
+    let canConnect: Bool
+    let connect: (DesktopConnectionRoute) -> Void
+    let select: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var transport: String {
+        switch snapshot.session {
+        case .connected(let route?): return "\(route.studioTitle) (connected)"
+        case .connecting(let route?): return "\(route.studioTitle) (connecting)"
+        case .connected(nil): return "Connected"
+        case .connecting(nil): return "Connecting…"
+        case nil: return snapshot.bestAvailableRoute.map { "\($0.studioTitle) available" } ?? "No route available"
+        }
+    }
+
+    var body: some View {
+        AdaptiveNavigation {
+            List {
+                if let mac = snapshot.mac {
+                    Section {
+                        LabeledRow("Status", value: PhoneHomeStudioStatus(snapshot).text)
+                        LabeledRow("Transport", value: transport)
+                        LabeledRow("Latency", value: PhoneHomeStudioStatus.latency(snapshot) ?? "Not measured")
+                        LabeledRow("Throughput", value: snapshot.throughputMbps.map(Self.throughput) ?? "Not measured yet")
+                        LabeledRow("USB", value: snapshot.usbVerified ? "Verified" : "Not verified")
+                        if let battery = mac.battery {
+                            LabeledRow("Mac battery", value: "\(battery.percent)%\(battery.charging ? ", charging" : "")")
+                        }
+                        if let link = mac.link { LabeledRow("Network", value: link.label) }
+                    } header: {
+                        Text(mac.name).textCase(nil)
+                    } footer: {
+                        Text("Latency is one authenticated round trip to the Mac. Throughput is from your latest session.")
+                    }
+                }
+                Section("Connect using") {
+                    ForEach(routes) { option in
+                        DesktopRouteRow(status: option, showsDetails: true, enabled: canConnect) { connect(option.route) }
+                            .accessibilityIdentifier("desktop-route-\(option.route.rawValue)")
+                    }
+                }
+                if macs.count > 1 {
+                    Section("Paired Macs") {
+                        ForEach(macs) { mac in
+                            Button { select(mac.id) } label: {
+                                HStack(spacing: 12) {
+                                    Text(mac.name).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                    if mac.id == selectedID {
+                                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                                    }
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .disabled(!canConnect)
+                            .accessibilityAddTraits(mac.id == selectedID ? .isSelected : [])
+                            .accessibilityIdentifier("details-mac-\(mac.id)")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Connection Details")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    static func throughput(_ mbps: Double) -> String {
+        mbps < 10 ? String(format: "%.1f Mbps", mbps) : "\(Int(mbps.rounded())) Mbps"
     }
 }
 
@@ -701,21 +1019,43 @@ private struct DesktopRouteSheetSizing: ViewModifier {
     }
 }
 
-// MARK: - QR scanner
+// MARK: - Pairing entry
 
-/// Camera QR scanner with a paste fallback (no camera, simulator, or denied access).
-struct PairingScannerSheet: View {
-    let onCode: (String) -> Void
+enum PairingEntryMode: Hashable, Identifiable {
+    case scan, code
+    var id: Self { self }
+}
+
+private enum PairingEntry {
+    case local(LocalPairingInvite)
+    case remote(String)
+
+    init(scanned text: String) {
+        if let invite = LocalPairingInvite(text) { self = .local(invite) }
+        else { self = .remote(text) }
+    }
+}
+
+private struct PairingEntrySheet: View {
+    let onEntry: (PairingEntry) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
+    @State private var mode: PairingEntryMode
     @State private var pasted = ""
+    @State private var manualCode = ""
+    @State private var invalidCode = false
     @State private var cameraState: String?
     @State private var cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
 
+    init(mode: PairingEntryMode, onEntry: @escaping (PairingEntry) -> Void) {
+        _mode = State(initialValue: mode)
+        self.onEntry = onEntry
+    }
+
     private var cameraMessage: String? {
         switch cameraAuthorization {
-        case .denied: return "Camera access is off. Paste the pairing link or go to Settings → Apps → SideExtend to allow the camera."
+        case .denied: return "Camera access is off. You can paste a pairing link."
         case .restricted: return "The camera is unavailable. Paste the pairing link to continue."
         default: return cameraState
         }
@@ -725,37 +1065,13 @@ struct PairingScannerSheet: View {
         AdaptiveNavigation {
             ScrollView {
                 VStack(spacing: 18) {
-                    ZStack {
-                        Color.black.accessibilityHidden(true)
-                        if cameraAuthorization == .authorized || cameraAuthorization == .notDetermined {
-                            QRCameraView(onCode: onCode, onState: {
-                                cameraState = $0
-                                cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
-                            })
-                            .accessibilityHidden(true)
-                        }
-                        RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.7), lineWidth: 2)
-                            .padding(36).allowsHitTesting(false).accessibilityHidden(true)
-                        if let cameraMessage {
-                            Text(cameraMessage).font(.subheadline).multilineTextAlignment(.center).padding()
-                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-                    .aspectRatio(1, contentMode: .fit)
-                    .frame(maxWidth: 350)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    Text("Point the camera at the pairing QR code in SideExtend on your Mac: Devices → Pairing QR code for this Wi-Fi, or Remote Control for Away from Home. You’ll compare a 6-digit code before anything is trusted.")
-                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if cameraAuthorization == .denied {
-                        Button("Open Settings") {
-                            if let settings = URL(string: UIApplication.openSettingsURLString) { openURL(settings) }
-                        }
-                    }
-                    HStack {
-                        TextField("Or paste the pairing link", text: $pasted)
-                            .textFieldStyle(.roundedBorder).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Button("Pair") { onCode(pasted) }.disabled(pasted.isEmpty)
+                    Picker("Pairing method", selection: $mode) {
+                        Text("Scan QR").tag(PairingEntryMode.scan)
+                        Text("Enter code").tag(PairingEntryMode.code)
+                    }.pickerStyle(.segmented)
+                    switch mode {
+                    case .scan: scanner
+                    case .code: codeEntry
                     }
                 }
                 .padding(20)
@@ -770,6 +1086,78 @@ struct PairingScannerSheet: View {
             .navigationTitle("Pair a Mac")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+    }
+
+    private var codeEntry: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("On the same Wi-Fi, open SideExtend → Devices → Pairing code on your Mac.")
+                .foregroundStyle(.secondary)
+            TextField("Pairing code", text: $manualCode)
+                .textFieldStyle(.roundedBorder)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                .onSubmit(submitManualCode)
+                .onChange(of: manualCode) { _ in invalidCode = false }
+                .accessibilityIdentifier("manual-pairing-code-field")
+            if invalidCode {
+                Label("Check the code on your Mac and enter it again.", systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
+            Button(action: submitManualCode) {
+                Text("Pair").frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(manualCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func submitManualCode() {
+        guard let invite = LocalPairingInvite(manualCode: manualCode) else { invalidCode = true; return }
+        onEntry(.local(invite))
+    }
+
+    private var scanner: some View {
+        VStack(spacing: 18) {
+            if let cameraMessage {
+                Label(cameraMessage, systemImage: "camera")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ZStack {
+                    Color.black.accessibilityHidden(true)
+                    QRCameraView(onCode: { onEntry(PairingEntry(scanned: $0)) }, onState: {
+                        cameraState = $0
+                        cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+                    })
+                    .accessibilityHidden(true)
+                    RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.7), lineWidth: 2)
+                        .padding(36).allowsHitTesting(false).accessibilityHidden(true)
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .frame(maxWidth: 350)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            HStack {
+                TextField("Paste pairing link", text: $pasted)
+                    .textFieldStyle(.roundedBorder).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button { onEntry(PairingEntry(scanned: pasted)) } label: {
+                    Text("Pair").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .disabled(pasted.isEmpty)
+            }
+            if cameraAuthorization == .denied {
+                Button {
+                    if let settings = URL(string: UIApplication.openSettingsURLString) { openURL(settings) }
+                } label: {
+                    Text("Open Settings").frame(minHeight: 44).contentShape(Rectangle())
+                }
+            }
+            Text("For Wi-Fi, open Devices → Pairing code on your Mac. For Away from Home, open Remote Control. Approve the matching verification code on both devices.")
+                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -849,27 +1237,21 @@ struct TrackpadWorkspace: View {
     let receiver: StreamReceiver
     let inputEnabled: Bool
     var previewOnly = false
+    var route: DesktopConnectionRoute? = nil
     let disconnect: () -> Void
 
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("sideextend.trackpad.hasUsedGestures") private var hasUsedGestures = false
-    @State private var rim = Rim.idle
-
-    private enum Rim: Equatable {
-        case idle, click(UUID), dragging
-    }
 
     var body: some View {
         GeometryReader { geometry in
             let landscape = geometry.size.width > geometry.size.height
             let rail = landscape && !textSize.isAccessibilitySize
-            DeskTrackpadSurface(receiver: receiver, inputEnabled: inputEnabled,
-                                previewOnly: previewOnly, feedback: respond)
+            TrackpadPad(receiver: receiver, inputEnabled: inputEnabled, previewOnly: previewOnly) {
+                if !hasUsedGestures { hasUsedGestures = true }
+            }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background {
-                    padFinish.allowsHitTesting(false).accessibilityHidden(true)
-                }
                 .accessibilityElement()
                 .accessibilityLabel("Trackpad surface")
                 .accessibilityHint("Move the Mac pointer. Tap to click, hold and move to drag, or use two fingers to scroll or secondary click.")
@@ -903,12 +1285,6 @@ struct TrackpadWorkspace: View {
         }
         .environment(\.colorScheme, .dark)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: hasUsedGestures)
-        .task(id: rim) {
-            guard case .click(let token) = rim else { return }
-            try? await Task.sleep(nanoseconds: 130_000_000)
-            guard !Task.isCancelled, rim == .click(token) else { return }
-            settleRim()
-        }
     }
 
     private var header: some View {
@@ -954,6 +1330,11 @@ struct TrackpadWorkspace: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(name))
             .accessibilityValue("Connected")
+            if let route {
+                Label(route.title, systemImage: route.symbol)
+                    .font(.caption)
+                    .foregroundStyle(Color.white.opacity(0.72))
+            }
         }
     }
 
@@ -986,9 +1367,44 @@ struct TrackpadWorkspace: View {
         .padding(16)
         .transition(.opacity)
     }
+}
+
+/// The trackpad surface in its satin finish, with the rim's click flash and
+/// drag highlight. Shared by the standalone Trackpad and the Control Deck.
+struct TrackpadPad: View {
+    let receiver: StreamReceiver
+    let inputEnabled: Bool
+    var previewOnly = false
+    var cornerRadius: CGFloat = 24
+    var classicFinish: ClassicMacFinish?
+    /// The first recognized gesture, and every one after it.
+    var onGesture: () -> Void = {}
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var rim = Rim.idle
+
+    private enum Rim: Equatable {
+        case idle, click(UUID), dragging
+    }
+
+    var body: some View {
+        DeskTrackpadSurface(receiver: receiver, inputEnabled: inputEnabled,
+                            previewOnly: previewOnly, feedback: respond)
+            .background {
+                TrackpadFinish(cornerRadius: cornerRadius, classicFinish: classicFinish, feedback: feedbackColor)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .task(id: rim) {
+                guard case .click(let token) = rim else { return }
+                try? await Task.sleep(nanoseconds: 130_000_000)
+                guard !Task.isCancelled, rim == .click(token) else { return }
+                settleRim()
+            }
+    }
 
     private func respond(to feedback: TrackpadPadFeedback) {
-        if !hasUsedGestures { hasUsedGestures = true }
+        onGesture()
         switch feedback {
         case .interaction: break
         case .click: rim = .click(UUID())
@@ -1003,116 +1419,11 @@ struct TrackpadWorkspace: View {
         }
     }
 
-    private var padFinish: some View {
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        let feedbackColor = PhoneDashboardColor.cyan.opacity(rim == .dragging ? 0.86 : 0.62)
-        return shape
-            .fill(LinearGradient(colors: [Color(red: 0.235, green: 0.248, blue: 0.271),
-                                         Color(red: 0.151, green: 0.164, blue: 0.188),
-                                         Color(red: 0.103, green: 0.113, blue: 0.137)],
-                                 startPoint: .top, endPoint: .bottom))
-            .shadow(color: .black.opacity(0.72), radius: 13, x: 0, y: 7)
-            .overlay {
-                shape.strokeBorder(LinearGradient(colors: [Color.white.opacity(0.30),
-                                                          Color.white.opacity(0.065),
-                                                          Color.black.opacity(0.55)],
-                                                   startPoint: .top, endPoint: .bottom), lineWidth: 1)
-            }
-            .overlay {
-                shape.inset(by: 1).strokeBorder(Color.black.opacity(0.34), lineWidth: 1)
-            }
-            .overlay {
-                shape.strokeBorder(feedbackColor, lineWidth: 1.5)
-                    .shadow(color: feedbackColor.opacity(0.72), radius: 5)
-                    .opacity(rim == .idle ? 0 : 1)
-            }
-    }
-}
-
-// MARK: - Desk Mode
-
-/// Desk Mode: the Mac desktop above a keyboard and trackpad on a foldable
-/// with an active sideways fold. Layout, keys and chrome are shared.
-struct DeskWorkspace<Video: View>: View {
-    @ObservedObject var receiver: StreamReceiver
-    @Binding var deskMode: Bool
-    let inputEnabled: Bool
-    let video: Video
-    @StateObject private var keyboard = DeskKeyboardController()
-    @Environment(\.scenePhase) private var scenePhase
-
-    init(receiver: StreamReceiver, deskMode: Binding<Bool>, inputEnabled: Bool, @ViewBuilder video: () -> Video) {
-        self.receiver = receiver; self._deskMode = deskMode; self.inputEnabled = inputEnabled; self.video = video()
-    }
-
-    var body: some View {
-        GeometryReader { geometry in
-            let insets = geometry.safeAreaInsets
-            let plan = DeskLayoutPlan.make(size: geometry.size,
-                                           insets: (insets.top, insets.leading, insets.bottom, insets.trailing),
-                                           video: receiver.videoSize)
-            ZStack(alignment: .topLeading) {
-                Color(.systemBackground)
-                video.frame(width: plan.video.width, height: plan.video.height)
-                    .offset(x: plan.video.minX, y: plan.video.minY)
-                DeskToolbar(status: status, nativeKeyboardEnabled: receiver.macSupportsKeyboard && receiver.keyboardPresentation.focus?.allowsTyping == true,
-                            privacyAvailable: receiver.macSupportsPrivacyScreen, privacyOn: receiver.privacyScreenOn,
-                            openNativeKeyboard: { keyboard.reset(); receiver.showPhoneKeyboard() },
-                            togglePrivacy: { receiver.setPrivacyScreen(!receiver.privacyScreenOn) },
-                            exit: { deskMode = false })
-                    .frame(width: plan.toolbar.width, height: plan.toolbar.height)
-                    .offset(x: plan.toolbar.minX, y: plan.toolbar.minY)
-                DeskKeyboardView(controller: keyboard, functionRow: plan.functionRow, keyHeight: plan.keyHeight)
-                    .frame(width: plan.keyboard.width, height: plan.keyboard.height)
-                    .offset(x: plan.keyboard.minX, y: plan.keyboard.minY)
-                    .allowsHitTesting(inputEnabled)
-                DeskTrackpadSurface(receiver: receiver, inputEnabled: inputEnabled)
-                    .background(DeskTrackpadChrome())
-                    .frame(width: plan.trackpad.width, height: plan.trackpad.height)
-                    .offset(x: plan.trackpad.minX, y: plan.trackpad.minY)
-                    .accessibilityElement().accessibilityLabel("Trackpad")
-                    .accessibilityHint("Move the Mac pointer. Tap to click, hold then move to drag, two fingers to scroll.")
-            }
-            .onChange(of: geometry.size) { _ in keyboard.reset() }
-        }
-        // The system keyboard (globe) overlays the desk controls; it must not
-        // resize the desktop a second time.
-        .ignoresSafeArea(.keyboard)
-        .onAppear { configure() }
-        .onDisappear { keyboard.reset() }
-        .onChange(of: scenePhase) { phase in if phase != .active { keyboard.reset() } }
-        .onChange(of: inputEnabled) { enabled in if !enabled { keyboard.reset() } }
-        .onChange(of: receiver.connected) { _ in keyboard.reset(); sync() }
-        .onChange(of: receiver.macSupportsKeyboardKeys) { _ in sync() }
-        .onChange(of: receiver.keyboardPresentation) { _ in sync() }
-        .onChange(of: receiver.keyboardPresentation.focus?.token) { token in keyboard.focusChanged(to: token) }
-    }
-
-    private var status: String? {
-        DeskKeyboardStatus.text(macSupportsKeyboard: receiver.macSupportsKeyboard,
-                                physicalKeys: receiver.macSupportsKeyboardKeys,
-                                focus: receiver.keyboardPresentation.focus) ?? receiver.keyboardError
-    }
-
-    private func sync() {
-        keyboard.physicalKeysSupported = receiver.macSupportsKeyboardKeys
-        keyboard.typingAvailable = DeskKeyboardStatus.typingAvailable(macSupportsKeyboard: receiver.macSupportsKeyboard,
-                                                                      focus: receiver.keyboardPresentation.focus)
-    }
-
-    private func configure() {
-        keyboard.focusChanged(to: receiver.keyboardPresentation.focus?.token)
-        sync()
-        // The user's Input haptics setting (Off/Light/Standard/Strong), read per key.
-        keyboard.feedback = { PhoneHaptics.key() }
-        keyboard.send = { [weak receiver = self.receiver] output in
-            guard let receiver else { return false }
-            switch output {
-            case .text(let text): return receiver.sendDeskKeyboard(.text, text: text)
-            case .backspace: return receiver.sendDeskKeyboard(.backspace)
-            case .enter: return receiver.sendDeskKeyboard(.enter)
-            case .key(let name, let modifiers): return receiver.sendDeskKeyboard(.key, key: name, modifiers: modifiers)
-            }
+    private var feedbackColor: Color {
+        switch rim {
+        case .idle: return .clear
+        case .click: return PhoneDashboardColor.cyan.opacity(0.62)
+        case .dragging: return PhoneDashboardColor.cyan.opacity(0.86)
         }
     }
 }
@@ -1212,6 +1523,9 @@ struct DeskTrackpadSurface: UIViewRepresentable {
             contactGate.observeLift(contactsAreDown: false)
         }
         override func touchesBegan(_ t: Set<UITouch>, with e: UIEvent?) {
+            // A captured mouse already clicks on the Mac (HardwareInputBridge).
+            let t = HardwareInputBridge.shared.capturesMouse ? t.filter { $0.type != .indirectPointer } : t
+            guard !t.isEmpty else { return }
             touches.formUnion(t)
             if mode == .inactive { contactGate.cancel(contactsAreDown: true) }
             push(e)

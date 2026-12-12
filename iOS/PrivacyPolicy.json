@@ -1,0 +1,30 @@
+[
+  {
+    "title": "Your devices",
+    "body": "SideExtend lets you view and control a Mac or use your iPhone or iPad as a second display. You can use it without a SideExtend account. The app has no ads or third-party advertising trackers."
+  },
+  {
+    "title": "Finding and pairing a Mac",
+    "body": "Local Network access lets devices advertise their names and connection details and find each other on your network. If you scan a pairing code, the camera reads it on your device. Compare the codes and approve only devices you trust. SideExtend saves device names, connection details and pairing credentials so you can reconnect. Credentials are stored in Keychain and may survive reinstalling the app. Forget the pairing on both devices to remove trust."
+  },
+  {
+    "title": "Screen and controls",
+    "body": "The Mac uses Screen Recording permission to send its display to your connected device. Input permissions let it act on your taps, typing and pointer movements. Anything visible on the shared screen can reach the other device. Disconnect to stop the session. Revoke permissions in system settings or disable Remote Control on your Mac to limit access."
+  },
+  {
+    "title": "Previews and widgets",
+    "body": "If you enable previews, SideExtend saves a still of your selected desktop on this device for Home and widgets. Anyone who can see the widget may see the image. An unlocked Mac with Allow widget snapshots enabled can send a new still to an authorized device between sessions. Turn off Show Mac screen previews or forget the Mac to delete the saved image."
+  },
+  {
+    "title": "Remote connections",
+    "body": "Away from Home uses the relay configured on your Mac to help your devices connect and may carry their encrypted traffic. The relay processes network addresses, routing identifiers, connection times and traffic volume. Your relay operator and any optional network provider, such as Tailscale, manage their own connection records. Check their policies before connecting."
+  },
+  {
+    "title": "Dictation, files and clipboard",
+    "body": "When you dictate, the microphone and Apple speech recognition turn speech into text for your Mac. If on-device recognition is unavailable, Apple may process audio on its servers. Sharing a file or clipboard contents sends that information to the other device. Remove queued files from SideExtend and saved copies from the receiving device. Screenshots you save to Photos stay there until you delete them."
+  },
+  {
+    "title": "Help and deletion requests",
+    "body": "SideExtend keeps recent diagnostic information on your devices to troubleshoot connections. Review anything you share. GitHub support reports are public. Never post pairing codes, private screenshots, network addresses or unedited logs. For help removing local data or a public report, use SideExtend support and refer to the issue number without posting personal details."
+  }
+]

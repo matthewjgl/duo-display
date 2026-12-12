@@ -44,3 +44,35 @@ struct CaptureSourceCheck {
         return true
     }
 }
+
+/// Which SideExtend window Remote Control may show: the main workspace, named
+/// by its AppKit window number and this process, never by title. Every other
+/// SideExtend window (Privacy Screen, pairing approval, menus, sheets) stays
+/// out. SCK attaches an excepted window's sheets unless
+/// `includeChildWindows` is off, which needs macOS 14.2, so earlier systems
+/// show no SideExtend window at all. The same policy filters the desktop
+/// video, the phone's Windows list, its thumbnails and a direct selection.
+struct OwnWindowCapturePolicy: Equatable {
+    let ownPID: pid_t
+    /// nil: no SideExtend window may be shown.
+    let workspaceWindowID: CGWindowID?
+
+    init(ownPID: pid_t, workspaceWindowNumber: Int?, childWindowsExcludable: Bool) {
+        self.ownPID = ownPID
+        workspaceWindowID = childWindowsExcludable
+            ? workspaceWindowNumber.flatMap { $0 > 0 ? CGWindowID(exactly: $0) : nil } : nil
+    }
+
+    /// Other apps' windows pass; a window whose owner is unknown does not.
+    func admits(windowID: CGWindowID, pid: pid_t?) -> Bool {
+        guard let pid else { return false }
+        return pid != ownPID || windowID == workspaceWindowID
+    }
+
+    /// The workspace among SCK's windows, matched by number and process.
+    func exception<W>(in windows: [W], id: (W) -> CGWindowID, pid: (W) -> pid_t?) -> W? {
+        guard let workspaceWindowID else { return nil }
+        let matches = windows.filter { id($0) == workspaceWindowID && pid($0) == ownPID }
+        return matches.count == 1 ? matches[0] : nil
+    }
+}

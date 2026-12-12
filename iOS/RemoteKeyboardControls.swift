@@ -3,7 +3,7 @@ import UIKit
 
 struct RemoteKeyboardControls: View {
     @ObservedObject var receiver: StreamReceiver
-    /// Desk Mode has its own persistent keyboard: the system keyboard opens
+    /// The Control Deck has its own keyboard: the system keyboard opens
     /// only when asked for (globe), never automatically over the desk.
     var deskMode = false
     private var systemKeyboardVisible: Bool {
@@ -87,6 +87,28 @@ private struct RemoteKeyboardEditor: UIViewRepresentable {
     final class CommitTextView: UITextView {
         var onUnmark: ((UITextView) -> Void)?
         override func unmarkText() { super.unmarkText(); onUnmark?(self) }
+        // A captured hardware keyboard already reaches the Mac as real keys
+        // (HardwareInputBridge): its presses must not also type here.
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            if !Self.captured(presses) { super.pressesBegan(presses, with: event) }
+        }
+        override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            if !Self.captured(presses) { super.pressesChanged(presses, with: event) }
+        }
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            if !Self.captured(presses) { super.pressesEnded(presses, with: event) }
+        }
+        override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            if !Self.captured(presses) { super.pressesCancelled(presses, with: event) }
+        }
+        private static func captured(_ presses: Set<UIPress>) -> Bool {
+            HardwareInputBridge.shared.capturesKeyboard && presses.allSatisfy { $0.key != nil }
+        }
+        // Command-V and other edit shortcuts already reach the Mac as keys;
+        // here they would also paste or edit the phone's own text.
+        override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+            !HardwareInputBridge.shared.capturesKeyboard && super.canPerformAction(action, withSender: sender)
+        }
     }
     final class Coordinator: NSObject, UITextViewDelegate {
         weak var receiver:StreamReceiver?

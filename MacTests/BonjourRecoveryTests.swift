@@ -66,6 +66,34 @@ final class BonjourRecoveryTests: XCTestCase {
         XCTAssertTrue(DiscoveryGuidance.noPairableMac.contains("does not mean the Mac is not advertising"))
     }
 
+    func testReadyBrowserDiagnosticsFollowArrivalsAndDepartures() async throws {
+        let type = "_duodiag._tcp"
+        let name = "SideExtend Diagnostic " + UUID().uuidString
+        let browser = BonjourBrowser(type: type, watchesPath: false)
+        let listener = try NWListener(using: .tcp)
+        defer { listener.cancel(); browser.cancel() }
+        browser.start()
+        let ready = try await eventually { browser.diagnostic.contains("ready") }
+        XCTAssertTrue(ready, browser.diagnostic)
+        listener.service = .init(name: name, type: type, domain: "local.")
+        listener.newConnectionHandler = { $0.cancel() }
+        listener.start(queue: .main)
+        func seesMac() -> Bool {
+            browser.results.contains {
+                if case .service(let found, _, _, _) = $0.endpoint { return found == name }
+                return false
+            }
+        }
+        let arrived = try await eventually { seesMac() }
+        XCTAssertTrue(arrived, browser.diagnostic)
+        XCTAssertTrue(browser.diagnostic.contains("results \(browser.results.count)"), browser.diagnostic)
+        listener.service = nil
+        listener.cancel()
+        let departed = try await eventually { !seesMac() }
+        XCTAssertTrue(departed, browser.diagnostic)
+        XCTAssertTrue(browser.diagnostic.contains("results \(browser.results.count)"), browser.diagnostic)
+    }
+
     func testPersistentQuickPairDiscoverySurvivesWindowAndRecoveryWithoutApprovalBypass() async throws {
         let mac = PairingDiscovery(pairingWindow: 0.05, watchesPath: false)
         let phone = PairingDiscovery(watchesPath: false)

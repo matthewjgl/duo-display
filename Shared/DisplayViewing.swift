@@ -1,7 +1,7 @@
 // Display viewing: which Mac display the phone's live video shows.
 //
 // Compiled into the Mac sender, Mac receiver, iOS app and the Mac test bundle;
-// keep it Foundation/CoreGraphics only and buildable at macOS 12 / iOS 15.
+// Keep it buildable at macOS 12 / iOS 15.
 //
 // The phone's own SideExtend display stays alive (windows stay in place) while
 // another display is viewed. Switching changes only the capture source; it never
@@ -9,6 +9,7 @@
 
 import Foundation
 import CoreGraphics
+import ImageIO
 
 /// Same type as macOS `CGDirectDisplayID`; spelled out so iOS compiles this file.
 typealias DisplayViewID = UInt32
@@ -47,6 +48,10 @@ struct DisplayViewState: Codable, Equatable {
     let seq: Int
     /// Actual picture inside the encoded frame. Older senders omit this.
     var content: CGRect? = nil
+    /// The single Mac window being shown, when `viewing` is a window token.
+    /// Older senders and display views omit it.
+    var window: WindowViewDescriptor? = nil
+    var windowUnavailable: Bool? = nil
 
     var viewingDisplay: DisplayViewDescriptor? { displays.first { $0.id == viewing } }
     var viewingOwn: Bool { viewing == DisplayViewWire.ownToken }
@@ -93,6 +98,12 @@ struct DisplayViewMapping: Equatable {
     var own = true
     /// Encoded video width in pixels; scroll deltas arrive in video pixels.
     var videoPixelsWide = 0
+    /// Set while one Mac window is shown: input maps onto its current frame
+    /// instead of the display. `displayID` is then the display under it.
+    var window: WindowViewTarget? = nil
+
+    /// Global logical rect that the picture shows: the window frame, or the display.
+    func bounds(display: (DisplayViewID) -> CGRect) -> CGRect { window?.frame ?? display(displayID) }
 
     static let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
 
@@ -221,17 +232,17 @@ struct DisplayViewPreference: Equatable {
 /// only after the in-flight one is confirmed or fails. A completion for a
 /// target that is no longer in flight is ignored. A failed change re-applies
 /// the last confirmed source (once — a failing revert does not loop).
-struct DisplaySourceSequencer: Equatable {
-    private(set) var confirmed: DisplayViewID
-    private(set) var inFlight: DisplayViewID?
-    private(set) var pending: DisplayViewID?
+struct ViewSourceSequencer<Source: Equatable>: Equatable {
+    private(set) var confirmed: Source
+    private(set) var inFlight: Source?
+    private(set) var pending: Source?
     /// The in-flight change is a revert to `confirmed`, not a user request.
     private(set) var reverting = false
 
-    init(confirmed: DisplayViewID) { self.confirmed = confirmed }
+    init(confirmed: Source) { self.confirmed = confirmed }
 
     /// Returns a target to apply NOW, or nil when queued/coalesced/no-op.
-    mutating func request(_ id: DisplayViewID, force: Bool = false) -> DisplayViewID? {
+    mutating func request(_ id: Source, force: Bool = false) -> Source? {
         if inFlight != nil {
             pending = (id == inFlight && !force) ? nil : id
             return nil
@@ -243,7 +254,7 @@ struct DisplaySourceSequencer: Equatable {
 
     /// The filter change for `id` was confirmed by a verified frame (success)
     /// or failed/timed out. Returns the next target to apply, if any.
-    mutating func finish(_ id: DisplayViewID, success: Bool) -> DisplayViewID? {
+    mutating func finish(_ id: Source, success: Bool) -> Source? {
         guard inFlight == id else { return nil }          // stale completion
         let wasRevert = reverting
         inFlight = nil; reverting = false
@@ -262,7 +273,7 @@ struct DisplaySourceSequencer: Equatable {
     }
 
     /// Capture (re)started on `id`: everything in flight belonged to the old stream.
-    mutating func reset(confirmed id: DisplayViewID) { self = Self(confirmed: id) }
+    mutating func reset(confirmed id: Source) { self = Self(confirmed: id) }
 }
 
 /// Stale-frame gate (Codex review item 2). While a source change is unconfirmed,
@@ -270,17 +281,26 @@ struct DisplaySourceSequencer: Equatable {
 /// confirms it. Mismatched frames and frames WITHOUT metadata are dropped; there
 /// is no timeout acceptance — a timeout fails the change and the sequencer
 /// reverts, so new-display input is never paired with an unverified picture.
+///
+/// A window can move while its switch is in flight, so a window target is
+/// matched by size only (within a point); SCK reports a window frame's
+/// global rect as `screenRect`, a display's as its bounds.
 struct SourceConfirmationGate: Equatable {
     enum Verdict: Equatable { case pass, drop, confirm }
     private(set) var expected: CGRect?
-    mutating func arm(_ rect: CGRect) { expected = rect }
-    mutating func disarm() { expected = nil }
+    private(set) var sizeOnly = false
+    mutating func arm(_ rect: CGRect, sizeOnly: Bool = false) { expected = rect; self.sizeOnly = sizeOnly }
+    mutating func disarm() { expected = nil; sizeOnly = false }
     var armed: Bool { expected != nil }
     mutating func evaluate(screenRect: CGRect?) -> Verdict {
         guard let expected else { return .pass }
-        guard let screenRect, Self.same(screenRect, expected) else { return .drop }
-        self.expected = nil
+        guard let screenRect, sizeOnly ? Self.sameSize(screenRect, expected) : Self.same(screenRect, expected) else { return .drop }
+        disarm()
         return .confirm
+    }
+    static func sameSize(_ a: CGRect, _ b: CGRect) -> Bool {
+        [a.width, a.height, b.width, b.height].allSatisfy { $0.isFinite && $0 > 0 }
+            && abs(a.width - b.width) <= 1 && abs(a.height - b.height) <= 1
     }
     static func same(_ a: CGRect, _ b: CGRect) -> Bool {
         zip([a.minX, a.minY, a.width, a.height], [b.minX, b.minY, b.width, b.height])
@@ -360,5 +380,144 @@ struct ManualPointerCentering: Equatable {
               [bounds.minX, bounds.minY, bounds.width, bounds.height].allSatisfy({ $0.isFinite }) else { return nil }
         // Integral point inside the half-open rect, so it belongs to this display.
         return CGPoint(x: (bounds.minX + bounds.width / 2).rounded(.down), y: (bounds.minY + bounds.height / 2).rounded(.down))
+    }
+}
+
+// MARK: - Single-window viewing (Remote Control desktop sessions)
+
+/// What the capture shows: a whole display or one window.
+enum ViewSource: Equatable {
+    case display(DisplayViewID)
+    case window(UInt32)
+}
+
+enum WindowViewWire {
+    /// Mac welcome flag: this Mac lists and shows single windows.
+    static let capability = "windowViews"
+    /// Phone -> Mac: send the current window list.
+    static let listRequest = "windowList"
+    /// Mac -> phone: the window list (`WindowViewList`).
+    static let list = "windowViews"
+    static let previews = "windowViewPreviews"
+    static let includePreviews = "includePreviews"
+    /// Window picks travel as `displayView` targets with this prefix.
+    static let tokenPrefix = "window-"
+    static let maxWindows = 40
+
+    static func token(_ id: UInt32) -> String { tokenPrefix + String(id) }
+    static func windowID(_ token: String) -> UInt32? {
+        guard token.hasPrefix(tokenPrefix), let id = UInt32(token.dropFirst(tokenPrefix.count)), id != 0 else { return nil }
+        return id
+    }
+}
+
+/// One selectable Mac window, as the phone sees it.
+struct WindowViewDescriptor: Codable, Equatable, Identifiable {
+    /// `WindowViewWire.token(windowID)`.
+    let id: String
+    let title: String
+    let app: String
+    /// Global frame in points (y-down) when listed.
+    let frame: CGRect
+}
+
+struct WindowViewList: Codable, Equatable {
+    let windows: [WindowViewDescriptor]
+    let seq: Int
+}
+
+/// One on-demand set of JPEG snapshots for the corresponding window list.
+struct WindowViewPreviews: Codable, Equatable {
+    static let maxItems = 6
+    static let maxSide = 224
+    static let maxJPEGBytes = 16 * 1024
+
+    let seq: Int
+    let images: [String: Data]
+
+    init?(seq: Int, images: [String: Data]) {
+        guard seq > 0, images.count <= Self.maxItems,
+              images.allSatisfy({ WindowViewWire.windowID($0.key) != nil && Self.validJPEG($0.value) }) else { return nil }
+        self.seq = seq
+        self.images = images
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let seq = try container.decode(Int.self, forKey: .seq)
+        let images = try container.decode([String: Data].self, forKey: .images)
+        guard let valid = Self(seq: seq, images: images) else {
+            throw DecodingError.dataCorruptedError(forKey: .images, in: container, debugDescription: "Invalid window previews")
+        }
+        self = valid
+    }
+
+    func matching(_ list: WindowViewList?) -> [String: Data] {
+        guard let list, list.seq == seq else { return [:] }
+        let ids = Set(list.windows.map(\.id))
+        return images.filter { ids.contains($0.key) }
+    }
+
+    private static func validJPEG(_ data: Data) -> Bool {
+        guard (1...maxJPEGBytes).contains(data.count),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) as String? == "public.jpeg",
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let width = info[kCGImagePropertyPixelWidth as String] as? Int,
+              let height = info[kCGImagePropertyPixelHeight as String] as? Int else { return false }
+        return (1...maxSide).contains(width) && (1...maxSide).contains(height)
+    }
+}
+
+/// The window input is routed to while it is shown.
+struct WindowViewTarget: Equatable {
+    let id: UInt32
+    let pid: Int32
+    /// Current global frame (CoreGraphics points, y-down), from the latest frame's `screenRect`.
+    var frame: CGRect
+}
+
+enum WindowFrameGeometry {
+    /// SCK draws a window anchored top-left inside the output buffer.
+    /// `contentRect` is in points; scaled by `scaleFactor` it is buffer pixels.
+    /// Returns the picture normalized to the buffer, or nil when unusable.
+    static func content(contentRect: CGRect, scaleFactor: CGFloat, buffer: CGSize) -> CGRect? {
+        let values = [contentRect.minX, contentRect.minY, contentRect.width, contentRect.height,
+                      scaleFactor, buffer.width, buffer.height]
+        guard values.allSatisfy({ $0.isFinite }), contentRect.width > 0, contentRect.height > 0,
+              scaleFactor > 0, buffer.width > 0, buffer.height > 0 else { return nil }
+        let rect = CGRect(x: contentRect.minX * scaleFactor / buffer.width, y: contentRect.minY * scaleFactor / buffer.height,
+                          width: contentRect.width * scaleFactor / buffer.width, height: contentRect.height * scaleFactor / buffer.height)
+        // Rounding in SCK's reported rect can exceed the buffer by a hair.
+        let clipped = rect.intersection(DisplayViewMapping.unit)
+        guard !clipped.isNull, clipped.width > 0.01, clipped.height > 0.01 else { return nil }
+        return clipped
+    }
+
+    /// Whether a new frame's geometry differs enough to re-map input.
+    static func changed(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+        zip([a.minX, a.minY, a.width, a.height], [b.minX, b.minY, b.width, b.height]).contains { abs($0 - $1) > tolerance }
+    }
+}
+
+/// Fail-closed admission of input while one window is shown. Only that
+/// window (or a sheet, menu or popover of the same app on top of it) may
+/// receive a press; keys only while its app is frontmost.
+enum WindowControlGate {
+    /// An on-screen, normal-level window, front to back.
+    struct Window: Equatable {
+        let id: UInt32
+        let pid: Int32
+        let frame: CGRect
+    }
+
+    static func admitsPress(at point: CGPoint, target: WindowViewTarget, windows: [Window]) -> Bool {
+        guard point.x.isFinite, point.y.isFinite, windows.contains(where: { $0.id == target.id }),
+              let hit = windows.first(where: { FollowMouseArbiter.contains($0.frame, point) }) else { return false }
+        return hit.id == target.id && hit.pid == target.pid
+    }
+
+    static func admitsKeys(frontmost pid: Int32?, target: WindowViewTarget, windows: [Window]) -> Bool {
+        pid == target.pid && windows.first(where: { $0.pid == pid })?.id == target.id
     }
 }

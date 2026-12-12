@@ -31,7 +31,7 @@ enum PhoneName {
 }
 
 /// Landing page — hosts the Mac app download and explains the two-app setup.
-let macAppURL = URL(string: "https://myduodisplay.com/download")!
+let macAppURL = URL(string: "https://sideextend.com/download/")!
 
 @main
 struct DuoDisplayPhoneApp: App {
@@ -72,15 +72,19 @@ struct ReceiverScreen: View {
     @StateObject private var versionGate = VersionGate()
     @State private var showSettings = false
     @State private var showSessionControls = false
+    @State private var showMacWindows = false
     /// The stream ignores touches until turned off. Ends with the session.
     @State private var viewOnly = false
     @State private var openKeyboardAfterSettings = false
     @ObservedObject private var pairingApproval = PairingApprovalCoordinator.shared
     @State private var showPairingApproval = false
+    /// Send to Mac: opened when the app comes forward with newly shared files.
+    @State private var showSendToMac = false
+    @State private var sendToMacSeen: Set<String> = []
     @AppStorage(PhoneInputMode.defaultsKey) private var inputMode = PhoneInputMode.touch.rawValue
     @State private var showOnboarding = false
-    @State private var scanAfterOnboarding = false
-    @State private var showScanner = false
+    @State private var pairAfterOnboarding: PairingEntryMode?
+    @State private var pairingEntryMode: PairingEntryMode?
     @State private var nagDismissed = false
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("showAnalytics") private var showAnalytics = false
@@ -109,11 +113,14 @@ struct ReceiverScreen: View {
     private var remoteEntry: (attempt: Data, name: String, progress: RemoteConnectionStage.Progress)? {
         guard let attempt = remoteClient.attemptNonce, attempt != revealedRemoteAttempt else { return nil }
         switch remoteClient.phase {
-        case .connecting(let name, let stage): return (attempt, name, .connecting(stage))
+        case .connecting(let name, let stage):
+            let progress: RemoteConnectionStage.Progress = remoteClient.waitingForMacWake ? .waitingForMacWake
+                : remoteClient.isRecoveringConnection ? .reconnecting : .connecting(stage)
+            return (attempt, name, progress)
         case .connected(let name):
             return remoteClient.activeMode == .trackpad && model.receiver.trackpadOnlySessionID == attempt
                 ? nil : (attempt, name, .connecting(.stream))
-        case .reconnecting(let name): return (attempt, name, .reconnecting)
+        case .reconnecting(let name): return (attempt, name, remoteClient.waitingForMacWake ? .waitingForMacWake : .reconnecting)
         default: return nil
         }
     }
@@ -153,54 +160,133 @@ struct ReceiverScreen: View {
         return nil
     }
 
+    /// Files shared from another app since they were last shown open the
+    /// Send to Mac sheet, unless pairing or Settings is on screen.
+    private func presentSharedFiles() {
+        guard !model.isOfflineUIPreview else { return }
+        let waiting = Set(SendToMacOutbox.items().map(\.id))
+        guard !waiting.isSubset(of: sendToMacSeen), pairingApproval.prompt == nil, !showSettings,
+              !showPairingApproval, !showOnboarding, pairingEntryMode == nil, !showSendToMac, !showMacWindows else { return }
+        sendToMacSeen.formUnion(waiting)
+        showSessionControls = false
+        model.receiver.hidePhoneKeyboard(); model.receiver.resetInputs()
+        showSendToMac = true
+    }
+
+    private func openMacWindows() {
+        model.receiver.hidePhoneKeyboard()
+        model.receiver.resetInputs()
+        showMacWindows = true
+    }
+
     var body: some View {
         let showsSessionHandle = isStreaming && remoteEntry == nil && revealingRemoteAttempt == nil && !showSettings
         AdaptiveNavigation {
             receiverContent
-                .accessibilityHidden(showSessionControls)
+                .accessibilityHidden(showSessionControls || showMacWindows)
                 .onAppear { model.receiver.inputFeedback = { feedback in DispatchQueue.main.async { PhoneHaptics.emit(feedback) } } }
                 .onChange(of: matchMacResolution) { model.receiver.setRemoteDisplayMatching($0) }
                 .navigationBarTitleDisplayMode(.inline)
                 .hideReceiverNavigation(immersive: isStreaming || remoteEntry != nil || trackpadMacName != nil)
+                .overlay(alignment: .topLeading) {
+                    if showsMacWindowsButton && !showMacWindows && model.receiver.keyboardError == nil {
+                        MacWindowsButton(open: openMacWindows)
+                            .padding(.leading, 14)
+                            .padding(.top, 8)
+                    }
+                }
                 .overlay {
                     if showsSessionHandle {
                         SessionControlOverlay(receiver: model.receiver, isOpen: $showSessionControls,
-                                              inputMode: $inputMode, deskMode: hasHorizontalDeskFold ? deskModeControl : nil,
+                                              inputMode: $inputMode, deskMode: controlDeckBinding,
                                               desktopRoute: remoteClient.activeRoute, viewOnly: $viewOnly,
-                                              stream: model.streamBridge) {
+                                              stream: model.streamBridge, showsHandle: !showsControlDeck) {
                             showSettings = true
                         }
                     }
                 }
                 .onChange(of: showsSessionHandle) { if !$0 { showSessionControls = false } }
-                .onChange(of: isStreaming) { if !$0 { viewOnly = false } }
+                .onChange(of: showsMacWindowsButton) { if !$0 { showMacWindows = false } }
+                .onChange(of: isStreaming) { streaming in
+                    if !streaming {
+                        viewOnly = false
+                        controlDeckRequested = false
+                        deskFoldDismissed = false
+                    }
+                }
+                .onChange(of: controlDeckOffered) { offered in
+                    if !offered { controlDeckRequested = false }
+                }
+                .onChange(of: showsControlDeck) { _ in
+                    model.receiver.hidePhoneKeyboard()
+                    model.receiver.resetInputs()
+                }
                 .onChange(of: viewOnly) { if $0 { model.receiver.hidePhoneKeyboard(); model.receiver.resetInputs() } }
+                .onAppear { HardwareInputBridge.shared.update(receiver: model.receiver, route: hardwareInputRoute) }
+                .onChange(of: hardwareInputRoute) { HardwareInputBridge.shared.update(receiver: model.receiver, route: $0) }
         }
     }
 
-    @State private var deskModeRequested = false
+    @AppStorage(HardwareInputBridge.enabledKey) private var hardwareInputEnabled = true
+    /// The phone's own keyboard and mouse reach the Mac only while this
+    /// session takes input from the phone (PROTOCOL.md 6.14).
+    private var hardwareInputRoute: HardwareInputBridge.Route {
+        let receiver = model.receiver
+        let input = trackpadMacName != nil ? scenePhase == .active && !showSettings && !showPairingApproval
+            : isStreaming && sessionInputEnabled
+        return .init(active: hardwareInputEnabled && receiver.connected && input,
+                     hardwareWire: receiver.macSupportsHardwareInput,
+                     keyboardWire: receiver.macSupportsKeyboard,
+                     pointerWire: receiver.macSupportsTrackpad)
+    }
+
+    @AppStorage(ControlDeckPresence.enabledKey) private var controlDeckEnabled = ControlDeckPresence.enabledByDefault
+    @State private var controlDeckRequested = false
     @State private var hasHorizontalDeskFold = false
-    private var deskMode: Bool { hasHorizontalDeskFold && deskModeRequested }
-    private var deskModeControl: Binding<Bool> {
-        Binding(get: { deskMode }, set: { deskModeRequested = hasHorizontalDeskFold && $0 })
+    @State private var deskFoldDismissed = false
+    /// Control Desktop, not Second Display or Trackpad: the phone controls a Mac screen.
+    private var controlDesktopSession: Bool {
+        model.receiver.remoteSession && !model.receiver.remoteSecondDisplay && model.receiver.trackpadOnlySessionID == nil
+    }
+    private var showsMacWindowsButton: Bool {
+        isStreaming && controlDesktopSession && model.receiver.connected && model.receiver.macSupportsWindowViews
+            && remoteEntry == nil && revealingRemoteAttempt == nil && !model.receiver.link.phase.isInTransition
+            && !showSettings && !showSessionControls && !showPairingApproval && !showSendToMac && !viewOnly
+    }
+    private var controlDeckOffered: Bool {
+        ControlDeckPresence.offered(enabled: controlDeckEnabled, controlDesktop: controlDesktopSession,
+                                    deskFold: hasHorizontalDeskFold)
+    }
+    private var automaticDeskFold: Bool {
+        hasHorizontalDeskFold && controlDesktopSession && model.receiver.macSupportsTrackpad
+    }
+    private var showsControlDeck: Bool {
+        if automaticDeskFold { return !deskFoldDismissed }
+        return ControlDeckPresence.shows(enabled: controlDeckEnabled, requested: controlDeckRequested,
+                                         controlDesktop: controlDesktopSession, deskFold: hasHorizontalDeskFold)
     }
 
-    private func hasDeskFold(in geometry: GeometryProxy) -> Bool {
-        guard #available(iOS 27.1, *) else { return false }
-        return geometry.reservedRegions(kind: .division).contains { region in
-            region.isActive && ReceiverViewport.isSidewaysDeskFold(region.frame, in: geometry.size)
-        }
+    private var controlDeckBinding: Binding<Bool>? {
+        guard automaticDeskFold || controlDeckOffered else { return nil }
+        return Binding(get: { showsControlDeck }, set: { shown in
+            if automaticDeskFold {
+                deskFoldDismissed = !shown
+                if !shown { controlDeckRequested = false }
+            } else {
+                controlDeckRequested = shown
+            }
+        })
     }
 
     private func updateDeskPosture(_ isHalfFoldedSideways: Bool) {
         guard hasHorizontalDeskFold != isHalfFoldedSideways else { return }
         hasHorizontalDeskFold = isHalfFoldedSideways
-        deskModeRequested = isHalfFoldedSideways
+        deskFoldDismissed = false
     }
-    // The saved preference controls Mac-side resolution matching. Framing always fills.
     @AppStorage("remoteFillsScreen") private var matchMacResolution = true
     private var sessionInputEnabled: Bool {
-        scenePhase == .active && !showSettings && !showSessionControls && !showPairingApproval && !viewOnly
+        scenePhase == .active && !showSettings && !showSessionControls && !showMacWindows && !showPairingApproval && !viewOnly
+            && model.receiver.displayViewState?.windowUnavailable != true
             && !model.receiver.link.phase.isInTransition && remoteEntry == nil && revealingRemoteAttempt == nil
     }
     private var videoLayer: some View {
@@ -209,7 +295,7 @@ struct ReceiverScreen: View {
                        useMetal: metalRenderer,
                        inputMode: model.receiver.macSupportsTrackpad ? (PhoneInputMode(rawValue: inputMode) ?? .touch) : .touch,
                        inputEnabled: sessionInputEnabled,
-                       keyboardZoom: !deskMode,
+                       keyboardZoom: !showsControlDeck,
                        remoteViewport: model.remoteViewport,
                        stream: model.streamBridge)
             .id("\(metalRenderer)-\(metalDrawables)")   // rebuild the layer tree on toggle
@@ -221,21 +307,24 @@ struct ReceiverScreen: View {
         GeometryReader { geometry in
             let entry = remoteEntry
             let livePreview = entry.map { $0.attempt == previewedRemoteAttempt && $0.attempt == readyRemoteAttempt } ?? false
-            let animatePreview = entry != nil && !reduceMotion && !deskMode
+            let animatePreview = entry != nil && !reduceMotion && !showsControlDeck
             ZStack {
                 if entry != nil || revealingRemoteAttempt != nil { RemoteConnectionBackground() }
                 if let trackpadMacName {
                     TrackpadWorkspace(name: trackpadMacName, receiver: model.receiver,
-                                      inputEnabled: scenePhase == .active && !showSettings && !showPairingApproval) {
+                                      inputEnabled: scenePhase == .active && !showSettings && !showPairingApproval,
+                                      route: remoteClient.activeRoute) {
                         remoteClient.userDisconnect()
                     }
                 } else if isStreaming {
                     ZStack {
                         Color.black.ignoresSafeArea()
-                        if deskMode {
-                            // Desk Mode: desktop above, persistent keyboard, trackpad below.
-                            DeskWorkspace(receiver: model.receiver, deskMode: deskModeControl,
-                                          inputEnabled: sessionInputEnabled) { videoLayer }
+                        if showsControlDeck {
+                            // Control Deck: the Mac screen above a keyboard or trackpad.
+                            ControlDeckWorkspace(receiver: model.receiver, inputEnabled: sessionInputEnabled,
+                                                 folded: hasHorizontalDeskFold,
+                                                 openSessionControls: { showSessionControls = true },
+                                                 reportVideoArea: { model.setDeckVideoArea($0) }) { videoLayer }
                         } else {
                             videoLayer.ignoresSafeArea(.container)
                         }
@@ -247,6 +336,24 @@ struct ReceiverScreen: View {
                     .allowsHitTesting(entry == nil && revealingRemoteAttempt == nil)
                     .ignoresSafeArea(.container)
                     if entry == nil && revealingRemoteAttempt == nil {
+                    if model.receiver.displayViewState?.windowUnavailable == true && !showSessionControls && !showMacWindows
+                        && !model.receiver.link.phase.isInTransition {
+                        Button {
+                            if showsMacWindowsButton { openMacWindows() }
+                            else { showSessionControls = true }
+                        } label: {
+                            VStack(spacing: 6) {
+                                Label("Window unavailable", systemImage: "macwindow")
+                                    .font(.headline)
+                                Text("Choose another window or display")
+                                    .font(.subheadline)
+                            }
+                            .multilineTextAlignment(.center)
+                            .padding(16)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        }
+                        .buttonStyle(.plain)
+                    }
                     // Optional latency + FPS HUD, bottom-right corner. OFF by
                     // default: the live numbers now live in the Mac app's menu
                     // bar (the phone reports them over the control channel), so
@@ -293,7 +400,7 @@ struct ReceiverScreen: View {
                     if viewOnly {
                         if !showSessionControls { ViewOnlyPill { viewOnly = false } }
                     } else {
-                        RemoteKeyboardControls(receiver:model.receiver,deskMode:deskMode)
+                        RemoteKeyboardControls(receiver:model.receiver,deskMode:showsControlDeck)
                     }
                     #if DEBUG
                     Color.clear.allowsHitTesting(false).onAppear {
@@ -310,9 +417,10 @@ struct ReceiverScreen: View {
                     }
                 } else if entry == nil {
                     IdleView(receiver: model.receiver,
-                             acceptsQuickConnect: !showSettings && !showOnboarding && !showPairingApproval && !showScanner
+                             refreshScreenPreview: model.refreshScreenPreview(for:),
+                             acceptsQuickConnect: !showSettings && !showOnboarding && !showPairingApproval && pairingEntryMode == nil
                                  && requiredUpdate == nil && recommendedUpdate == nil,
-                             showScanner: $showScanner,
+                             pairingEntryMode: $pairingEntryMode,
                              openSettings: { showSettings = true })
                 }
                 if let entry, !livePreview {
@@ -340,20 +448,21 @@ struct ReceiverScreen: View {
             // The window, not this view: a sheet, the keyboard or the
             // hidden status bar change the view's frame but not the panel.
             .background(WindowObserver { model.updatePanel(window: $0) })
-            .sheet(isPresented: $showOnboarding,onDismiss:{
-                let shouldScan = scanAfterOnboarding
-                scanAfterOnboarding = false
+            .fullScreenCover(isPresented: $showOnboarding,onDismiss:{
+                let mode = pairAfterOnboarding
+                pairAfterOnboarding = nil
                 if pairingApproval.prompt != nil { showPairingApproval = true }
-                else if shouldScan && !model.receiver.connected { showScanner = true }
+                else if !model.receiver.connected { pairingEntryMode = mode }
+                presentSharedFiles()
             }) {
                 OnboardingView(onClose: { onboardingDismissed = true },
-                               onScan: { scanAfterOnboarding = true })
+                               onPair: { pairAfterOnboarding = $0 })
             }
         }
         .background {
             // Measure posture independently of the keyboard's video viewport.
             GeometryReader { geometry in
-                let deskFold = hasDeskFold(in: geometry)
+                let deskFold = geometry.horizontalDeskFold != nil
                 Color.clear
                     .onAppear { updateDeskPosture(deskFold) }
                     .onChange(of: deskFold) { updateDeskPosture($0) }
@@ -372,7 +481,7 @@ struct ReceiverScreen: View {
             // can become first responder without competing with the sheet.
             model.receiver.showPhoneKeyboard()
         }) {
-            SettingsView(receiver: model.receiver, deskMode: deskMode, openKeyboard: {
+            SettingsView(receiver: model.receiver, openKeyboard: {
                 openKeyboardAfterSettings = true
                 showSettings = false
             })
@@ -380,12 +489,26 @@ struct ReceiverScreen: View {
         .sheet(isPresented:$showPairingApproval,onDismiss:{
             if pairingApproval.prompt != nil { pairingApproval.cancel() }
         }) { PhonePairingSheet(pairing:pairingApproval) }
+        .sheet(isPresented: $showSendToMac, onDismiss: { model.receiver.clearFileTransfer() }) {
+            SendToMacSheet(receiver: model.receiver)
+        }
+        .sheet(isPresented: $showMacWindows, onDismiss: {
+            if pairingApproval.prompt != nil { showPairingApproval = true }
+            else { presentSharedFiles() }
+        }) {
+            MacWindowsPanel(receiver: model.receiver)
+        }
+        .onReceive(model.receiver.$fileTransfer) { progress in
+            // A saved file has left the phone; its staged copy is no longer needed.
+            if let progress, case .saved = progress.phase { SendToMacOutbox.remove(progress.id) }
+        }
         .onChange(of:pairingApproval.prompt?.id) { id in
             guard id != nil else { showPairingApproval = false;return }
             showSessionControls = false
             model.receiver.hidePhoneKeyboard();model.receiver.resetInputs()
             if showSettings { showSettings = false }
             else if showOnboarding { showOnboarding = false }
+            else if showMacWindows { showMacWindows = false }
             else { showPairingApproval = true }
         }
         // Below the force floor → blocking gate. Setter is a no-op: the user
@@ -467,7 +590,7 @@ struct ReceiverScreen: View {
                 if revealingRemoteAttempt == attempt { revealingRemoteAttempt = nil }
                 if remoteConnectedBadge == attempt { remoteConnectedBadge = nil }
             }
-            if reduceMotion || deskMode {
+            if reduceMotion || showsControlDeck {
                 revealedRemoteAttempt = attempt
             } else {
                 previewedRemoteAttempt = attempt
@@ -498,6 +621,7 @@ struct ReceiverScreen: View {
             switch phase {
             case .active:
                 model.sceneDidActivate()
+                presentSharedFiles()
                 // The user may have renamed the device in Settings meanwhile.
                 model.refreshAnnouncedName()
                 guard !model.isOfflineUIPreview else { return }
@@ -548,6 +672,7 @@ struct ReceiverScreen: View {
             if !hasConnectedBefore && !onboardingDismissed {
                 showOnboarding = true
             }
+            presentSharedFiles()
         }
     }
 }
@@ -626,8 +751,9 @@ struct ConnectionNoticeView: View {
 
 struct IdleView: View {
     @ObservedObject var receiver: StreamReceiver
+    let refreshScreenPreview: (String) async -> MacPreviewRefreshResult
     let acceptsQuickConnect: Bool
-    @Binding var showScanner: Bool
+    @Binding var pairingEntryMode: PairingEntryMode?
     let openSettings: () -> Void
     @ObservedObject private var pairingDiscovery = PairingDiscovery.shared
     @ObservedObject private var trusted = TrustedConnections.shared
@@ -647,10 +773,10 @@ struct IdleView: View {
     }
 
     var body: some View {
-        PhoneDevicesSection(receiver: receiver, localBusy: localBusy, previewScene: previewScene,
+        PhoneDevicesSection(receiver: receiver, refreshScreenPreview: refreshScreenPreview, localBusy: localBusy, previewScene: previewScene,
                             localAlerts: connectionFailure.map { [PhoneErrorCopy.summary($0)] } ?? [],
                             acceptsQuickConnect: acceptsQuickConnect,
-                            showScanner: $showScanner, openSettings: openSettings,
+                            pairingEntryMode: $pairingEntryMode, openSettings: openSettings,
                             openSupport: { showSupport = true }, startSecondDisplay: startSecondDisplay) {
             localFeedback
             nearbyMacs
@@ -673,7 +799,7 @@ struct IdleView: View {
             PhoneHomeCard {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text(pairingDiscovery.isPairing ? "Waiting for pairing approval" : "Connecting to your Mac…")
+                    Text(pairingDiscovery.isPairing ? pairingDiscovery.status : "Connecting to your Mac…")
                         .font(.subheadline).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Cancel") {
@@ -703,7 +829,10 @@ struct IdleView: View {
     /// Unpaired Macs found nearby. Pairing another Mac by QR and the
     /// connection help live in the home rows.
     @ViewBuilder private var nearbyMacs: some View {
-        if connectionOptions.isEmpty && trusted.rememberedPeers.isEmpty && !receiver.connected && !localBusy {
+        // Preview scenes show fixture Macs that aren't saved pairings; only the
+        // empty scene stands for a phone with nothing paired.
+        if connectionOptions.isEmpty && trusted.rememberedPeers.isEmpty && !receiver.connected && !localBusy
+            && (previewScene == nil || previewScene == "empty") {
             searchingForMacs
         } else if !connectionOptions.isEmpty {
             PhoneHomeCard {
@@ -726,7 +855,7 @@ struct IdleView: View {
         }
     }
 
-    /// Shown before the first Mac is found, so a new user can rescan and sees what to check.
+    /// Live discovery continues while the list is empty.
     private var searchingForMacs: some View {
         PhoneHomeCard {
             VStack(alignment: .leading, spacing: 10) {
@@ -734,29 +863,22 @@ struct IdleView: View {
                     Text("Nearby Macs").font(.headline).accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button(action: refreshMacs) {
-                        Label("Refresh", systemImage: "arrow.clockwise").frame(minHeight: 44)
+                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                     }
+                    .accessibilityLabel("Refresh Macs")
                     .disabled(connectionBusy)
                     .accessibilityIdentifier("home-refresh-macs")
                 }
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Looking for Macs on this network…").font(.subheadline)
-                }
-                Text("Open SideExtend on the Mac and keep both devices on the same Wi-Fi. If your Mac doesn't appear, click Pairing QR code on the Mac's Devices page and scan it here.")
+                Text("No Macs found yet").font(.subheadline.weight(.semibold))
+                Text("Keep SideExtend open on your Mac and use the same local network. If Devices has a “Visible to new devices on Wi-Fi” switch, turn it on.")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button { showScanner = true } label: {
-                    Label("Scan pairing QR code", systemImage: "qrcode.viewfinder").frame(minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                Text("Still nothing? Turn on Local Network for SideExtend on the Mac in System Settings → Privacy & Security, and on this iPhone in Settings.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Open iPhone Settings") {
+                Button {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                } label: {
+                    Text("Check Local Network access").frame(minHeight: 44).contentShape(Rectangle())
                 }
-                .frame(minHeight: 44)
+                .accessibilityHint("Opens SideExtend in Settings so you can check Local Network access")
             }
         }
     }
@@ -769,7 +891,8 @@ struct IdleView: View {
     private var connectionBusy: Bool { localBusy || remote.isConnecting || remote.isPairing }
 
     private var connectionOptions: [MacConnectionOption] {
-        MacConnectionOption.make(remembered: trusted.rememberedPeers, available: [],
+        let verifiedNearby = Set(trusted.rememberedPeers.compactMap { isNearby($0.id) ? $0.id : nil })
+        return MacConnectionOption.make(remembered: trusted.rememberedPeers, available: verifiedNearby,
             nearby: pairingDiscovery.macs.compactMap { result in
                 guard case .service(let name, _, _, _) = result.endpoint else { return nil }
                 return .init(token: String(describing: result.endpoint), name: name)
@@ -781,7 +904,7 @@ struct IdleView: View {
         clearConnectionMessages()
         retryPeer = mac.id
         let hasRelay = remote.remoteMacIDs.contains(mac.id)
-        if SecondDisplayRoute.preferred(nearby: trusted.result(for: mac.id) != nil, hasRelay: hasRelay) == .nearby {
+        if SecondDisplayRoute.preferred(nearby: isNearby(mac.id), hasRelay: hasRelay) == .nearby {
             startNearbySecondDisplay(mac, hasRelay: hasRelay)
             return
         }
@@ -789,18 +912,22 @@ struct IdleView: View {
         // or changing networks, without restarting discovery or the receiver.
         nearbyLookup = Task { @MainActor in
             for _ in 0..<10 {
-                if trusted.result(for: mac.id) != nil { break }
+                if isNearby(mac.id) { break }
                 do { try await Task.sleep(nanoseconds: 125_000_000) } catch { return }
             }
             guard !Task.isCancelled else { return }
             nearbyLookup = nil
             guard !receiver.connected, !connectionBusy else { return }
-            if trusted.result(for: mac.id) != nil {
+            if isNearby(mac.id) {
                 startNearbySecondDisplay(mac, hasRelay: true)
             } else {
                 remote.connect(macID: mac.id, name: mac.name, receiver: receiver, mode: .secondDisplay)
             }
         }
+    }
+
+    private func isNearby(_ peer: String) -> Bool {
+        trusted.result(for: peer) != nil || remote.localAvailability[peer] == .local
     }
 
     private func startNearbySecondDisplay(_ mac: TrustedPeerRegistry.Record, hasRelay: Bool) {
@@ -826,8 +953,9 @@ struct IdleView: View {
             actionMessage = "Mac is no longer nearby. Keep SideExtend open and try again."
             return
         }
-        _ = pairingDiscovery.pair(with: mac, name: PhoneName.current().name, onPaired: { peer in
+        _ = pairingDiscovery.pair(with: mac, name: PhoneName.current().name, onPaired: { peer, host in
             retryPeer = peer
+            if let host { trusted.rememberDirectHosts([host], for: peer) }
             trusted.connectAfterPairing(peer, receiver: receiver)
         })
     }
@@ -850,6 +978,7 @@ struct IdleView: View {
 
     private func retryConnection() {
         guard !connectionBusy else { return }
+        if pairingDiscovery.lastFailure != nil, pairingDiscovery.retryPairing() { return }
         if let mac = trusted.rememberedPeers.first(where: { $0.id == retryPeer }) { startSecondDisplay(mac) }
         else { refreshMacs() }
     }
@@ -886,6 +1015,7 @@ struct PhoneSupportView: View {
                 } header: { Text("Connection help") }
                 Section {
                     NavigationLink("Diagnostics") { PhoneDiagnosticsView(receiver: receiver) }
+                    NavigationLink("Privacy Policy") { PrivacyPolicyView() }
                 }
             }
             .font(.subheadline)
@@ -934,59 +1064,252 @@ private struct DuoSettingsCard<Content: View>: View {
 
 // MARK: - First-run onboarding (the Mac app is required to connect)
 
+private let supportURL = URL(string: "https://sideextend.com/support")!
+
+/// The three ways a first-run device reaches its Mac. The selected route
+/// names the primary button, the way a plan names a purchase button.
+private enum WelcomeRoute: CaseIterable, Identifiable {
+    case nearby, scan, code
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .nearby: "Same Wi-Fi"
+        case .scan: "Scan pairing QR code"
+        case .code: "Enter pairing code"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .nearby: "Open SideExtend on your Mac and allow Local Network access."
+        case .scan: "On your Mac, open Devices → Pairing code, or Remote Control for away from home."
+        case .code: "Type the code your Mac shows instead of scanning it."
+        }
+    }
+    var action: String {
+        switch self {
+        case .nearby: "Find My Mac"
+        case .scan: "Scan QR Code"
+        case .code: "Enter Code"
+        }
+    }
+}
+
+private let welcomeFeatures: [(icon: String, title: String)] = [
+    ("macwindow", "Live Mac screen"),
+    ("rectangle.on.rectangle", "Second display"),
+    ("keyboard", "Trackpad and Mac keys"),
+    ("mic", "Speak to type"),
+    ("speaker.wave.2", "Mac sound on phone"),
+    ("globe", "Away from home"),
+]
+
 /// Shown on first launch / while the device has never connected: SideExtend
 /// is two apps, and the iOS side is useless without the Mac app running.
 struct OnboardingView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var textSize
+    @State private var route = WelcomeRoute.nearby
+    @State private var showingPrivacy = false
     let onClose: () -> Void
-    let onScan: () -> Void
-    private func finish() { onClose();dismiss() }
-    private var introduction:some View {
-        VStack(alignment:.leading,spacing:14) {
-            Image(systemName:"laptopcomputer.and.iphone").font(.largeTitle).foregroundStyle(.tint).accessibilityHidden(true)
-            Text("Connect to your Mac").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-            Text("Control your desktop or use this device as a second display.").foregroundStyle(.secondary)
-            Link(destination:macAppURL) { Label("Download SideExtend for Mac",systemImage:"arrow.down.circle").frame(minHeight:44) }
-        }.fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
-    }
-    private var steps:some View {
-        VStack(alignment:.leading,spacing:24) {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Nearby", systemImage: "wifi").font(.headline)
-                Text("Open SideExtend on your Mac. Use the same Wi-Fi or a USB data cable. Allow Local Network access if prompted.")
-                    .foregroundStyle(.secondary)
-                Button(action: finish) { Text("Find Nearby Mac").font(.headline).frame(maxWidth: .infinity, minHeight: 44) }
-                    .buttonStyle(.borderedProminent)
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Away from Home", systemImage: "globe").font(.headline)
-                Text("If your Mac offers a pairing QR code in SideExtend → Remote Control, scan it once and approve the matching codes on both devices.")
-                    .foregroundStyle(.secondary)
-                Button {
-                    onScan()
-                    finish()
-                } label: {
-                    Label("Scan pairing QR code", systemImage: "qrcode.viewfinder").font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-            }
-        }.frame(maxWidth:.infinity,alignment:.leading)
-    }
-    var body:some View {
-        AdaptiveNavigation {
-            GeometryReader { geometry in
-                ScrollView {
-                    Group {
-                        if PhoneLayoutPolicy.columns(width:geometry.size.width,height:geometry.size.height,accessibility:textSize.isAccessibilitySize) == 2 {
-                            HStack(alignment:.top,spacing:32) { introduction;steps }
-                        } else { VStack(alignment:.leading,spacing:32) { introduction;steps } }
-                    }.padding(24).frame(maxWidth:860).frame(maxWidth:.infinity,alignment:.leading)
-                }
-            }.navigationTitle("Welcome to SideExtend").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Close",action:finish) } }
+    let onPair: (PairingEntryMode) -> Void
+
+    private func finish() { onClose(); dismiss() }
+    private func go() {
+        switch route {
+        case .nearby: break
+        case .scan: onPair(.scan)
+        case .code: onPair(.code)
         }
+        finish()
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 28) {
+                WelcomeHero().frame(height: 300).accessibilityHidden(true)
+                Text("Use your Mac from your phone")
+                    .font(.largeTitle.bold()).multilineTextAlignment(.center)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.top, -24)
+                features
+                VStack(spacing: 12) { ForEach(WelcomeRoute.allCases) { routeCard($0) } }
+                Text("On your Mac, open Devices and turn on Visible to new devices on Wi-Fi. Compare the six digits and approve on both devices. Away from Home requires a relay configured on the Mac.")
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                DisclosureGroup("Optional Tailscale setup") {
+                    VStack(alignment: .leading, spacing: 12) { TailscaleSetupOptions() }
+                        .padding(.top, 8)
+                }
+                .multilineTextAlignment(.leading)
+                Text("Using USB? Connect a data cable and unlock your device.")
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Privacy Policy") { showingPrivacy = true }.frame(minHeight: 44)
+            }
+            .padding(.horizontal, 24).padding(.bottom, 16)
+            .frame(maxWidth: 560).frame(maxWidth: .infinity)
+        }
+        .safeAreaInset(edge: .bottom) { footer }
+        .fullScreenCover(isPresented: $showingPrivacy) {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Privacy Policy").font(.headline).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Done") { showingPrivacy = false }.frame(minWidth: 44, minHeight: 44)
+                }
+                .padding(.horizontal)
+                Divider()
+                PrivacyPolicyView()
+            }
+            .foregroundStyle(.primary)
+            .tint(Color.accentColor)
+            .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+            .preferredColorScheme(.dark)
+        }
+        .overlay(alignment: .topTrailing) {
+            Button(action: finish) {
+                Image(systemName: "xmark").font(.title3.weight(.semibold))
+                    .frame(width: 44, height: 44).background(.white.opacity(0.14), in: Circle())
+            }
+            .accessibilityLabel("Close").padding(.trailing, 20).padding(.top, 8)
+        }
+        .foregroundStyle(.white).tint(.white)
+        .background(Color.black.ignoresSafeArea())
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var features: some View {
+        let columns = textSize.isAccessibilitySize ? 1 : 2
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .topLeading), count: columns),
+                         alignment: .leading, spacing: 18) {
+            ForEach(welcomeFeatures, id: \.title) { feature in
+                Label {
+                    Text(feature.title).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: feature.icon).frame(width: 26)
+                }
+                .font(.callout)
+                .accessibilityElement(children: .ignore).accessibilityLabel(feature.title)
+            }
+        }
+    }
+
+    private func routeCard(_ option: WelcomeRoute) -> some View {
+        let selected = option == route
+        return Button { route = option } label: {
+            HStack(alignment: .top, spacing: 16) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.title2).symbolRenderingMode(.palette)
+                    .foregroundStyle(selected ? Color.black : Color.white.opacity(0.35),
+                                     selected ? Color.white : Color.clear)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(option.title).font(.headline)
+                    Text(option.detail).font(.subheadline).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? Color.white.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 24))
+            .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(selected ? 0 : 0.22)))
+            .contentShape(RoundedRectangle(cornerRadius: 24))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var footer: some View {
+        VStack(spacing: 14) {
+            Button(action: go) {
+                Text(route.action).font(.headline).foregroundStyle(.black)
+                    .frame(maxWidth: .infinity, minHeight: 56)
+                    .background(.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            HStack(spacing: 28) {
+                Link("Get the Mac app", destination: macAppURL)
+                Link("Help", destination: supportURL)
+            }
+            .font(.subheadline).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 8)
+        .frame(maxWidth: 560).frame(maxWidth: .infinity)
+        .background(alignment: .top) {
+            LinearGradient(colors: [.black.opacity(0), .black], startPoint: .top, endPoint: .bottom)
+                .frame(height: 24).offset(y: -24)
+        }
+        .background(Color.black.ignoresSafeArea())
+    }
+}
+
+/// A drawn Mac screen, tilted toward the viewer, fading into the black page.
+/// No real screen content: it reads as "your Mac" without showing anyone's.
+private struct WelcomeHero: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = min(geometry.size.width * 0.86, 480)
+            ZStack {
+                Ellipse().fill(Color(red: 0.25, green: 0.4, blue: 1).opacity(0.35))
+                    .frame(width: width, height: width * 0.4).blur(radius: 60)
+                TimelineView(.animation(paused: reduceMotion)) { context in
+                    screen(width: width, time: context.date.timeIntervalSinceReferenceDate)
+                }
+                .rotation3DEffect(.degrees(20), axis: (x: 1, y: -0.35, z: 0.05), perspective: 0.6)
+                .offset(y: 24)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .overlay {
+                LinearGradient(stops: [.init(color: .clear, location: 0.45), .init(color: .black, location: 0.97)],
+                               startPoint: .top, endPoint: .bottom)
+            }
+            .clipped()
+        }
+        .ignoresSafeArea(edges: .top)
+    }
+
+    private func screen(width: CGFloat, time: TimeInterval) -> some View {
+        let height = width * 0.64
+        let pointer = CGPoint(x: width * (0.55 + 0.18 * sin(time * 0.6)), y: height * (0.42 + 0.14 * sin(time * 0.9 + 1)))
+        return ZStack(alignment: .topLeading) {
+            LinearGradient(colors: [Color(red: 0.18, green: 0.3, blue: 0.75), Color(red: 0.42, green: 0.32, blue: 0.86),
+                                    Color(red: 0.93, green: 0.5, blue: 0.7)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            Rectangle().fill(.black.opacity(0.35)).frame(height: height * 0.045)
+            window(width: width * 0.46, height: height * 0.42).offset(x: width * 0.08, y: height * 0.14)
+            window(width: width * 0.4, height: height * 0.38).offset(x: width * 0.46, y: height * 0.34)
+            HStack(spacing: width * 0.012) {
+                ForEach([Color.blue, .green, .yellow, .red, .purple, .teal, .gray], id: \.self) {
+                    RoundedRectangle(cornerRadius: width * 0.008).fill($0).frame(width: width * 0.04, height: width * 0.04)
+                }
+            }
+            .padding(width * 0.01)
+            .background(.white.opacity(0.3), in: RoundedRectangle(cornerRadius: width * 0.015))
+            .frame(width: width, height: height * 0.97, alignment: .bottom)
+            Image(systemName: "cursorarrow").font(.system(size: width * 0.045)).foregroundStyle(.white)
+                .shadow(radius: 2).position(pointer)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: width * 0.02))
+        .padding(width * 0.018)
+        .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: width * 0.035))
+        .overlay(RoundedRectangle(cornerRadius: width * 0.035).strokeBorder(.white.opacity(0.15)))
+    }
+
+    private func window(width: CGFloat, height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: height * 0.08) {
+            HStack(spacing: width * 0.025) {
+                ForEach([Color.red, .yellow, .green], id: \.self) { Circle().fill($0).frame(width: width * 0.04) }
+            }
+            Capsule().fill(Color.blue.opacity(0.7)).frame(width: width * 0.55, height: height * 0.06)
+            Capsule().fill(.gray.opacity(0.35)).frame(width: width * 0.8, height: height * 0.05)
+            Capsule().fill(.gray.opacity(0.35)).frame(width: width * 0.65, height: height * 0.05)
+            RoundedRectangle(cornerRadius: width * 0.03).fill(Color.cyan.opacity(0.18))
+        }
+        .padding(width * 0.05)
+        .frame(width: width, height: height, alignment: .topLeading)
+        .background(.white, in: RoundedRectangle(cornerRadius: width * 0.04))
+        .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
     }
 }
 
@@ -996,7 +1319,6 @@ struct SettingsView: View {
     @AppStorage("remoteFillsScreen") private var matchMacResolution = true
     @ObservedObject private var trusted = TrustedConnections.shared
     @ObservedObject var receiver: StreamReceiver
-    var deskMode = false
     var openKeyboard: () -> Void
     @Environment(\.dismiss) private var dismiss
     @AppStorage("showAnalytics") private var showAnalytics = false
@@ -1005,6 +1327,10 @@ struct SettingsView: View {
     @AppStorage(PhoneInputMode.defaultsKey) private var inputMode = PhoneInputMode.touch.rawValue
     @AppStorage(PhoneHapticLevel.defaultsKey) private var hapticLevel = PhoneHapticLevel.standard.rawValue
     @AppStorage(MacHomeWidgetState.showScreenKey) private var showScreenInWidgets = false
+    @AppStorage(PhoneHomeLayout.defaultsKey) private var storedHomeLayout = ""
+    @AppStorage(ControlDeckPresence.enabledKey) private var controlDeckEnabled = ControlDeckPresence.enabledByDefault
+    @AppStorage(ControlDeckAppearance.storageKey) private var controlDeckAppearance = ControlDeckAppearance.defaultAppearance
+    @AppStorage(ClassicMacFinish.storageKey) private var classicMacFinish = ClassicMacFinish.defaultFinish
 
     // Preserve existing preferences, but expose one mutually exclusive choice.
     private var statsMode: Binding<Int> {
@@ -1030,12 +1356,13 @@ struct SettingsView: View {
 
     @State private var confirmingDisconnect = false
     @State private var disconnecting = false
+    @State private var showingSharedFiles = false
     @FocusState private var editingDeviceName:Bool
     var body:some View {
         AdaptiveNavigation {
             // One native scrolling surface in every size class. Two Forms
             // side by side created independently sized/scrolling panels.
-            Form { sessionSection;inputSection;keyboardSection;displaySection;shortcutsSection;widgetsSection;helpSection }
+            Form { sessionSection;inputSection;HardwareInputSettingsSection(receiver:receiver);keyboardSection;displaySection;homeSection;shortcutsSection;widgetsSection;helpSection }
             .navigationTitle(receiver.connected ? "Session controls" : "Settings")
             .navigationBarTitleDisplayMode(.inline).tint(DuoPhoneTheme.accent)
             .modifier(PhoneSettingsChrome())
@@ -1053,6 +1380,9 @@ struct SettingsView: View {
                 }
                 Button("Keep connected",role:.cancel) {}
             } message: { Text("Your paired Macs and preferences will stay saved.") }
+            .sheet(isPresented: $showingSharedFiles, onDismiss: { receiver.clearFileTransfer() }) {
+                SendToMacSheet(receiver: receiver)
+            }
             .onAppear { if showAnalytics && showLatencyHUD { showLatencyHUD = false } }
         }.sessionStatusBarHidden(receiver.connected)
     }
@@ -1066,6 +1396,9 @@ struct SettingsView: View {
                 Label(receiver.connected ? receiver.link.phase.settingsTitle : "Not connected",systemImage:receiver.link.phase.settingsSymbol).font(.headline)
                 if receiver.connected { Text(receiver.link.phase.fullLabel).font(.subheadline).foregroundStyle(.secondary) }
             }.accessibilityElement(children:.combine).accessibilityLabel(receiver.link.phase.accessibilityLabel)
+            Button { showingSharedFiles = true } label: {
+                Label("Send to Mac", systemImage: "square.and.arrow.up")
+            }
             HStack {
                 Text("This \(deviceKind)")
                 DeviceNameField(focus:$editingDeviceName) { name in
@@ -1101,31 +1434,97 @@ struct SettingsView: View {
     }
     private var keyboardSection:some View {
         Section {
-            Button(action:openKeyboard) { Label("Show keyboard",systemImage:"keyboard") }
+            HStack {
+                Button {
+                    controlDeckEnabled.toggle()
+                } label: {
+                    Text("Custom Mac keyboard & trackpad")
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
+                Toggle("Custom Mac keyboard & trackpad", isOn: $controlDeckEnabled)
+                    .labelsHidden()
+                    .accessibilityIdentifier("custom-mac-keyboard-enabled")
+            }
+            Picker("Layout", selection: $controlDeckAppearance) {
+                ForEach(ControlDeckAppearance.allCases, id: \.self) { style in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(style.title)
+                        Text(style.summary)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("desk-style-\(style.rawValue)")
+                    .tag(style)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            .accessibilityIdentifier("desk-style-picker")
+            if controlDeckAppearance == .classicMac {
+                Picker("Classic Mac finish", selection: $classicMacFinish) {
+                    ForEach(ClassicMacFinish.allCases, id: \.self) { finish in
+                        Text(finish.title).tag(finish)
+                    }
+                }
+                .accessibilityIdentifier("classic-mac-finish-picker")
+            }
+            Button(action:openKeyboard) { Label("Show system keyboard",systemImage:"keyboard") }
                 .frame(minHeight:44)
                 .disabled(!receiver.connected || !receiver.macSupportsKeyboard || receiver.keyboardPresentation.focus?.allowsTyping != true)
                 .accessibilityHint("Close controls and type in the focused Mac field")
             Picker("Haptics",selection:$hapticLevel) {
                 ForEach(PhoneHapticLevel.allCases,id:\.rawValue) { level in Text(level.rawValue.capitalized).tag(level.rawValue) }
             }.accessibilityHint("Click and hold feedback in Touch and Trackpad")
-        } header: { Text("Keyboard & feedback") } footer: {
-            Text(receiver.keyboardPresentation.focus?.kind == .secure ? "Secure input is protected. Use your Mac keyboard." : "The keyboard opens when you select a supported text field. Use Show keyboard for manual access.")
+        } header: { Text("Keyboard & Trackpad") } footer: {
+            if controlDeckEnabled { Text("Open Keyboard & Trackpad from your session controls.") }
+            Text(receiver.keyboardPresentation.focus?.kind == .secure ? "Secure input is protected. Use your Mac keyboard." : "The system keyboard opens when you select a supported Mac text field.")
         }
     }
     private var displaySection:some View {
         Section {
             if receiver.remoteSession && !receiver.remoteSecondDisplay {
-                Toggle("Match Mac resolution", isOn: $matchMacResolution)
-                    .disabled(deskMode)
-                    .accessibilityHint("Use a compatible Mac resolution when available to show more of the desktop")
+                Toggle("Fit desktop to this device", isOn: $matchMacResolution)
+                    .accessibilityHint("Use a temporary desktop that matches this screen and darken the Mac display.")
             }
             NavigationLink { PhoneArrangementView(receiver:receiver) } label: { Label("Arrange displays",systemImage:"rectangle.3.group") }
                 .disabled(!receiver.connected || !receiver.macSupportsArrangement)
             ReceiverOrientationPicker()
             Toggle(isOn:$touchRipple) { Label("Show touch points",systemImage:"hand.tap") }
         } header: { Text("Display") } footer: {
-            Text("The picture fills the screen. If the screen shapes differ, some desktop edges are cropped.")
+            if receiver.remoteSession && !receiver.remoteSecondDisplay {
+                Text("On a compatible Mac, SideExtend resizes the desktop and turns on Privacy Screen. You can turn it off from either device. If the desktop can’t resize, pinch to zoom in on the full view.")
+            } else {
+                Text("The picture fills the screen. If the screen shapes differ, some desktop edges are cropped.")
+            }
         }
+    }
+    /// Changes only how Home is drawn: pairing, preferences and any session stay as they are.
+    private var homeSection: some View {
+        let layout = Binding(get: { PhoneHomeLayout(stored: storedHomeLayout) }, set: { storedHomeLayout = $0.rawValue })
+        return Section {
+            Picker(selection: layout) {
+                ForEach(PhoneHomeLayout.allCases) { option in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(option.title)
+                        Text(option.summary).font(.footnote).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .tag(option)
+                    .accessibilityIdentifier("home-layout-\(option.rawValue)")
+                }
+            } label: {
+                Text("Home layout")
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } header: { Text("Home layout") }
     }
     @ViewBuilder private var shortcutsSection: some View {
         if #available(iOS 16.0, *) {
@@ -1141,10 +1540,10 @@ struct SettingsView: View {
 
     private var widgetsSection:some View {
         Section {
-            Toggle(isOn:$showScreenInWidgets) { Label("Show Mac screen in widgets",systemImage:"photo.on.rectangle") }
+            Toggle(isOn:$showScreenInWidgets) { Label("Show Mac screen previews",systemImage:"photo.on.rectangle") }
                 .onChange(of:showScreenInWidgets) { MacWidgetStore.shared.setScreenPreviews($0) }
-        } header: { Text("Widgets") } footer: {
-            Text("Show one small picture of your Mac on the Home Screen. Tapping Refresh opens SideExtend. To refresh between sessions, turn on Allow widget snapshots on your Mac and use the same local network.")
+        } header: { Text("Screen previews") } footer: {
+            Text("Home and widgets can show a still of your desktop. Turn this off or forget the Mac to delete the saved image. Between sessions, enable Allow widget snapshots in Remote Control on your unlocked Mac. Refresh over Wi-Fi / LAN or Remote Access.")
         }
     }
     private var helpSection:some View {
@@ -1154,10 +1553,11 @@ struct SettingsView: View {
                 AdvancedStreamingSettings(receiver: receiver, statsMode: statsMode, statsDescription: statsDescription)
             }
             Link(destination:macAppURL) { Label("Get the Mac app",systemImage:"arrow.down.circle") }
+            NavigationLink("Privacy Policy") { PrivacyPolicyView() }
             NavigationLink("About SideExtend") {
                 Form {
                     LabeledRow("Version",value:version)
-                    Link("myduodisplay.com",destination:URL(string:"https://myduodisplay.com")!)
+                    Link("sideextend.com",destination:URL(string:"https://sideextend.com/")!)
                     Link("Source & licenses",destination:URL(string:"https://github.com/matthewjgl/duo-display")!)
                     if AppStore.isPubliclyAvailable { Link("Rate SideExtend",destination:AppStore.reviewURL) }
                 }.navigationTitle("About SideExtend")
@@ -1236,6 +1636,7 @@ private struct PhoneDiagnosticsContent:View {
     @ObservedObject var receiver:StreamReceiver
     @ObservedObject private var trusted = TrustedConnections.shared
     @ObservedObject private var pairing = PairingDiscovery.shared
+    @ObservedObject private var remote = RemoteAccessClient.shared
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
             Text(receiver.status)
@@ -1243,6 +1644,7 @@ private struct PhoneDiagnosticsContent:View {
             Text(pairing.status)
             Text(receiver.discoveryDiagnostic)
             Text(trusted.browserDiagnostic)
+            Text(remote.wifiDiagnostic)
             Text(pairing.diagnostics)
             Text("No devices found does not by itself mean permission was denied.")
             Button("Open Local Network settings") {
@@ -1481,6 +1883,16 @@ final class ReceiverModel: ObservableObject {
 
     /// The window this app renders into, kept to re-read on activation.
     private weak var panelWindow: UIWindow?
+    /// The Control Deck's video area in points, announced instead of the
+    /// window while the deck shows, so the Mac matches what is on screen.
+    private var deckVideoArea: CGSize?
+
+    func setDeckVideoArea(_ size: CGSize?) {
+        let area = size.flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
+        guard area != deckVideoArea else { return }
+        deckVideoArea = area
+        if let panelWindow { updatePanel(window: panelWindow) }
+    }
 
     /// Announce the window this app renders into. A rotation, a fold or
     /// unfold (iPhone Duo) and a multitasking resize all land here, so the
@@ -1505,7 +1917,7 @@ final class ReceiverModel: ObservableObject {
         } else {
             windowSize = window.bounds.size
         }
-        guard let panel = ReceiverPanelGeometry(window: windowSize,
+        guard let panel = ReceiverPanelGeometry(window: deckVideoArea ?? windowSize,
                                                 screen: screen.bounds.size,
                                                 nativePixels: screen.nativeBounds.size,
                                                 nativeScale: screen.nativeScale)
@@ -1534,6 +1946,13 @@ final class ReceiverModel: ObservableObject {
         receiver.setPanel(pixelsWide: w, pixelsHigh: h, scale: scale,
                           displayMaxFrameRate: displayMaxFrameRate,
                           limitsChanged: limitsChanged)
+        #if DEBUG
+        // `-DuoUIPreviewMatchMac YES`: the offline fixture behaves like a Mac
+        // that matched its resolution to the announced panel.
+        if receiver.debugOffline, UserDefaults.standard.bool(forKey: "DuoUIPreviewMatchMac") {
+            receiver.videoSize = CGSize(width: w, height: h)
+        }
+        #endif
     }
 
     var isOfflineUIPreview: Bool {
@@ -1551,8 +1970,11 @@ final class ReceiverModel: ObservableObject {
             receiver.debugGoOffline()
             if UserDefaults.standard.bool(forKey: "DuoUIPreviewConnected") {
                 receiver.debugConfigureUIControls()
+                if ControlDeckPreviewFixture.enabled { receiver.debugSetMacApps(ControlDeckPreviewFixture.apps()) }
                 receiver.live.fps = 60
                 receiver.live.latencyMs = 24
+                receiver.perf.fps = 60
+                receiver.perf.photonP50 = 24
                 receiver.perf.mbps = 18.6
             }
             return
@@ -1597,65 +2019,86 @@ final class ReceiverModel: ObservableObject {
         store.submit(frame, for: job)
     }
 
+    /// A widget's Refresh link: the same request as Home's refresh button,
+    /// for the Mac the link names, told back in the widget's words.
     func refreshWidgetPreview(from url: URL) async -> String? {
+        guard !isOfflineUIPreview, let state = MacWidgetStore.shared.stored,
+              state.action(for: url, selectedPeer: state.peerID) == .refreshSnapshot else { return nil }
+        switch await refreshScreenPreview(for: state.peerID) {
+        case .updated: return "Your Home Screen widget has a new preview."
+        case .current: return "The widget already has a recent preview."
+        case .busy, .cancelled: return nil
+        case .failed(let failure): return failure.message
+        }
+    }
+
+    /// Logs where each refresh ended, never the picture: neither side kept any
+    /// record of Refresh, so a failed one could not be diagnosed.
+    func refreshScreenPreview(for peer: String) async -> MacPreviewRefreshResult {
+        let started = ProcessInfo.processInfo.systemUptime
+        Log.info("preview refresh: started (\(desktopSessionMac == peer ? "frame from this desktop session" : "ask the Mac for a capture"))")
+        let result = await performScreenPreviewRefresh(for: peer)
+        let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+        switch result {
+        case .failed(let failure): Log.info("preview refresh: failed after \(ms) ms — \(failure.kind.headline): \(failure.message)")
+        default: Log.info("preview refresh: \(result) after \(ms) ms")
+        }
+        return result
+    }
+
+    private func performScreenPreviewRefresh(for peer: String) async -> MacPreviewRefreshResult {
         let store = MacWidgetStore.shared
         let trusted = TrustedConnections.shared
         guard !isOfflineUIPreview, UIApplication.shared.isProtectedDataAvailable,
-              let state = store.stored,
-              state.action(for: url, selectedPeer: state.peerID) == .refreshSnapshot,
-              !TrustedPeerRegistry.isRevoked(state.peerID) else { return nil }
+              !TrustedPeerRegistry.isRevoked(peer) else { return .cancelled }
         func stillSelected() -> Bool {
             let selection = UserDefaults.standard.string(forKey: "duo.selectedPairedMac")
             let peers = trusted.rememberedPeers
-            return (peers.first { $0.id == selection } ?? peers.first)?.id == state.peerID
+            return (peers.first { $0.id == selection } ?? peers.first)?.id == peer && store.stored?.peerID == peer
         }
-        guard stillSelected() else {
-            return "Select the paired Mac in SideExtend, then try refreshing the widget again."
+        guard stillSelected(), let state = store.stored else {
+            return .failed(.init("Select the paired Mac in SideExtend, then try refreshing again.", kind: .notSelected))
         }
         let job: MacWidgetStore.Job
-        switch store.beginRefresh(for: state.peerID, token: state.token) {
-        case .cached: return "The widget already has a recent preview."
-        case .busy: return nil
-        case .unavailable: return "Turn on Show Mac screen in widgets in SideExtend Settings."
+        switch store.beginRefresh(for: peer, token: state.token) {
+        case .cached: return .current
+        case .busy: return .busy
+        case .unavailable:
+            return .failed(.init("Turn on Show Mac screen previews in SideExtend Settings.", kind: .previewsOff))
         case .ready(let started): job = started
         }
         defer { store.finishRefresh(job) }
 
         do {
             let snapshot: MacWidgetSnapshot
-            if desktopSessionMac == state.peerID {
+            if desktopSessionMac == peer {
                 guard !receiver.privacyScreenOn, let frame = streamBridge.captureFrame() else {
-                    return "There isn’t a shareable frame in this desktop session. Turn off Privacy Screen if it’s on and try again once video is visible."
+                    return .failed(.init("There isn’t a shareable frame in this desktop session. Turn off Privacy Screen if it’s on and try again once video is visible.",
+                                         kind: .privacyScreen))
                 }
                 let capturedAt = Date()
                 let jpeg = await withCheckedContinuation { continuation in
                     MacWidgetStore.backgroundEncoder(frame) { continuation.resume(returning: $0) }
                 }
-                guard desktopSessionMac == state.peerID, !receiver.privacyScreenOn,
+                guard desktopSessionMac == peer, !receiver.privacyScreenOn,
                       let jpeg, let current = MacWidgetSnapshot(jpeg: jpeg, capturedAt: capturedAt) else {
-                    return "The desktop preview changed. Try refreshing the widget again."
+                    return .failed(.init("The desktop preview changed. Try refreshing again.", kind: .changed))
                 }
                 snapshot = current
             } else {
-                // A widget can launch the app before Bonjour has delivered its first result.
-                // Wait briefly for existing discovery without starting any new browse or stream.
-                let deadline = ProcessInfo.processInfo.systemUptime + 2
-                while trusted.result(for: state.peerID) == nil, ProcessInfo.processInfo.systemUptime < deadline {
-                    try await Task.sleep(nanoseconds: 200_000_000)
-                }
-                snapshot = try await trusted.requestWidgetSnapshot(from: state.peerID)
+                snapshot = try await RemoteAccessClient.shared.requestScreenSnapshot(for: peer)
             }
             guard !Task.isCancelled, UIApplication.shared.isProtectedDataAvailable, stillSelected(),
-                  !TrustedPeerRegistry.isRevoked(state.peerID) else { return nil }
+                  !TrustedPeerRegistry.isRevoked(peer) else { return .cancelled }
             return store.finishRefresh(job, snapshot: snapshot)
-                ? "Your Home Screen widget has a new preview."
-                : "The widget changed while refreshing. Try again."
+                ? .updated : .failed(.init("The preview changed while refreshing. Try again.", kind: .changed))
         } catch let failure as MacWidgetSnapshot.Failure {
-            return failure.message
+            return .failed(failure)
         } catch is CancellationError {
-            return nil
+            return .cancelled
         } catch {
-            return "Couldn’t refresh the widget preview. Keep SideExtend open on your Mac and try again."
+            return .failed(.init("Couldn’t refresh the screen preview. Keep SideExtend open on your Mac and try again.",
+                                 kind: .failed))
         }
     }
 
@@ -1827,7 +2270,7 @@ struct VideoLayerView: UIViewRepresentable {
     let useMetal: Bool
     let inputMode: PhoneInputMode
     let inputEnabled: Bool
-    /// Desk Mode keeps the desktop above its own keyboard: never zoom for a
+    /// The Control Deck keeps the desktop above its own keyboard: never zoom for a
     /// software keyboard there (it would shrink/zoom the picture twice).
     var keyboardZoom = true
     var remoteViewport = RemoteViewportState()
@@ -1964,7 +2407,7 @@ struct VideoLayerView: UIViewRepresentable {
                 lastPinchCenter = nil
                 localViewportTouches = false
             }
-            remoteViewport.prepare(session: remoteID)
+            remoteViewport.prepare(session: remoteID, fitDesktop: receiver?.remoteSecondDisplay == false)
             let token = receiver?.keyboardPresentation.focus?.token
             if active != zoomingForKeyboard || (active && token != zoomFocusToken && receiver?.keyboardPresentation.pointerHeld != true) {
                 cancelForViewportChange()
@@ -2114,6 +2557,7 @@ struct VideoLayerView: UIViewRepresentable {
         private var cursorVisible = false
 
         #if DEBUG
+        private var deckPreviewSize = CGSize.zero
         private lazy var viewportPreview:CALayer = {
             let preview = CALayer();preview.zPosition = 1
             preview.actions = ["bounds":NSNull(),"position":NSNull()]
@@ -2236,6 +2680,13 @@ struct VideoLayerView: UIViewRepresentable {
             if UserDefaults.standard.bool(forKey:"DuoUIPreviewKeyboardZoom") {
                 if viewportPreview.superlayer == nil { layer.addSublayer(viewportPreview) }
                 viewportPreview.frame = layerFrame
+            } else if ControlDeckPreviewFixture.enabled, let size = receiver?.videoSize, size != .zero {
+                if viewportPreview.superlayer == nil { layer.addSublayer(viewportPreview) }
+                if deckPreviewSize != size {
+                    deckPreviewSize = size
+                    viewportPreview.contents = ControlDeckPreviewFixture.desktop(size: size)
+                }
+                viewportPreview.frame = layerFrame
             }
             #endif
             CATransaction.commit()
@@ -2352,7 +2803,9 @@ struct VideoLayerView: UIViewRepresentable {
 
         private func isFinger(_ touch: UITouch) -> Bool {
             switch touch.type {
-            case .direct, .indirectPointer: return true
+            case .direct: return true
+            // A captured mouse already clicks on the Mac (HardwareInputBridge).
+            case .indirectPointer: return !HardwareInputBridge.shared.capturesMouse
             default: return false
             }
         }

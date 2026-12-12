@@ -43,10 +43,16 @@ final class PathChangeFilter {
 @MainActor
 final class BonjourBrowser {
     private(set) var results: [NWBrowser.Result] = []
-    private(set) var diagnostic = "Stopped"
+    private var statusDescription = "Stopped"
+    private var currentState: NWBrowser.State?
+    var diagnostic: String {
+        guard let currentState else { return statusDescription }
+        return "\(type) / local.: \(currentState) (attempt \(generation), results \(results.count))"
+    }
     private(set) var generation = 0
     private let type: String
     private let txt: Bool
+    private let peerToPeer: Bool
     private let retryDelay: TimeInterval
     private var browser: NWBrowser?
     private var path: NWPathMonitor?
@@ -63,10 +69,11 @@ final class BonjourBrowser {
 
     private let watchesPath: Bool
     /// `watchesPath: false` is for tests that must not depend on the host network.
-    init(type: String, txt: Bool = true, retryDelay: TimeInterval = 2,
+    /// `peerToPeer` also browses Apple peer-to-peer Wi-Fi, for services whose listener opts in.
+    init(type: String, txt: Bool = true, peerToPeer: Bool = false, retryDelay: TimeInterval = 2,
          startupTimeout: TimeInterval = 10, watchesPath: Bool = true,
          launch: @escaping (NWBrowser) -> Void = { $0.start(queue: .main) }) {
-        self.type = type; self.txt = txt; self.retryDelay = retryDelay
+        self.type = type; self.txt = txt; self.peerToPeer = peerToPeer; self.retryDelay = retryDelay
         self.startupTimeout = max(0.01, startupTimeout); self.launch = launch
         self.watchesPath = watchesPath
     }
@@ -94,20 +101,22 @@ final class BonjourBrowser {
         startupDeadline?.cancel(); startupDeadline = nil
         path?.cancel(); path = nil
         let old = browser; browser = nil; old?.cancel()
-        results = []; diagnostic = "Stopped"
+        results = []; currentState = nil; statusDescription = "Stopped"
     }
     private func replace() {
         guard active else { return }
         let old = browser; browser = nil; old?.cancel()
         generation += 1
         startupDeadline?.cancel(); becameReady = false
+        currentState = nil
+        statusDescription = "Starting \(type) / local. (attempt \(generation), timeout \(Int(startupTimeout))s)"
         results = []; onResults?([])
         let params = NWParameters.tcp
+        params.includePeerToPeer = peerToPeer
         let descriptor: NWBrowser.Descriptor = txt
             ? .bonjourWithTXTRecord(type: type, domain: "local.")
             : .bonjour(type: type, domain: "local.")
         let b = NWBrowser(for: descriptor, using: params); browser = b
-        diagnostic = "Starting \(type) / local. (attempt \(generation), timeout \(Int(startupTimeout))s)"
         let token = generation
         let deadline = startupTimeout
         startupDeadline = Task { [weak self, weak b] in
@@ -115,8 +124,9 @@ final class BonjourBrowser {
             guard !Task.isCancelled, let self, self.active, self.generation == token,
                   let b, self.browser === b, !self.becameReady else { return }
             self.browser = nil; b.cancel()
+            self.currentState = nil
+            self.statusDescription = "Startup timed out: \(self.type) / local.; no ready callback after \(Int(self.startupTimeout))s (attempt \(token)). Retrying with backoff; cause unconfirmed."
             self.results = []; self.onResults?([])
-            self.diagnostic = "Startup timed out: \(self.type) / local.; no ready callback after \(Int(self.startupTimeout))s (attempt \(token)). Retrying with backoff; cause unconfirmed."
             Log.info("discovery: " + self.diagnostic)
             self.onState?(.waiting(.posix(.ETIMEDOUT)))
             self.retry(after: .posix(.ETIMEDOUT))
@@ -131,7 +141,7 @@ final class BonjourBrowser {
         b.stateUpdateHandler = { [weak self, weak b] state in
             Task { @MainActor in
                 guard let self, let b, self.browser === b else { return }
-                self.diagnostic = "\(self.type) / local.: \(state) (attempt \(self.generation), results \(self.results.count))"
+                self.currentState = state
                 Log.info("discovery: " + self.diagnostic)
                 self.onState?(state)
                 switch state {

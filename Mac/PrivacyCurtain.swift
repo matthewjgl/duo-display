@@ -1,9 +1,9 @@
 import AppKit
 
 /// Optional Privacy Screen for Remote Control: black windows over the Mac's
-/// physical screens while the phone keeps receiving the desktop. SideExtend's
-/// own windows are excluded from Remote Control capture (MacSender.captureFilter),
-/// so the phone never sees the curtain.
+/// physical screens while the phone keeps receiving the desktop. Remote
+/// Control capture shows only SideExtend's workspace window
+/// (OwnWindowCapturePolicy), so the phone never sees the curtain.
 ///
 /// This is NOT a lock or security boundary: anyone at the Mac can end it, and
 /// macOS's lock screen, secure input and privacy indicators are never covered
@@ -66,6 +66,7 @@ final class PrivacyCurtain {
 
     /// One window per screen, rebuilt on hot-plug/arrangement changes.
     private func rebuild() {
+        guard engaged else { return }
         windows.forEach { $0.orderOut(nil); $0.close() }
         windows = NSScreen.screens.map(makeWindow)
     }
@@ -87,12 +88,14 @@ final class PrivacyCurtain {
         label.alignment = .center
         label.textColor = NSColor(white: 0.35, alpha: 1)
         label.font = .systemFont(ofSize: 13)
-        label.maximumNumberOfLines = 3
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
         label.translatesAutoresizingMaskIntoConstraints = false
         let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
         content.wantsLayer = true; content.layer?.backgroundColor = NSColor.black.cgColor
         content.addSubview(label)
         NSLayoutConstraint.activate([label.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                                     label.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -32),
                                      label.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -48)])
         window.contentView = content
         if showsWindows { window.orderFrontRegardless() }

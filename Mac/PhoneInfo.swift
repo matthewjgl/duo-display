@@ -28,6 +28,10 @@ struct PhoneInfo: Decodable {
     let session: String?    // "remote" for a Remote Control session; absent = local
     let phoneStreamingOptions: String?
     let remoteMatchesDisplay: Bool?  // opt-in from a compatible Remote Control receiver
+    let phoneDesktop: Bool?          // with remoteMatchesDisplay: the whole desktop in the
+                                     // phone's shape; absent = the Mac's own display
+    let cableHold: Bool?    // the user disconnected on the phone: don't move this
+                            // session onto USB (PROTOCOL.md 6.1); absent = allowed
 
     var streamingOptions: PhoneStreamingOptions? {
         guard let encoded = phoneStreamingOptions, encoded.utf8.count <= 3000 else { return nil }

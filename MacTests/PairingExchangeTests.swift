@@ -1,9 +1,44 @@
 import XCTest
 import Network
 import CryptoKit
+import dnssd
 
 @MainActor
 final class PairingExchangeTests: XCTestCase {
+    func testNearbyPairReportsRefusedPortPromptly() async throws {
+        let listening = expectation(description: "Temporary listener has a port")
+        let closed = expectation(description: "That port is closed")
+        let listener = try NWListener(using: .tcp)
+        listener.newConnectionHandler = { $0.cancel() }
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { listening.fulfill() }
+            if case .cancelled = state { closed.fulfill() }
+        }
+        listener.start(queue: .main)
+        await fulfillment(of: [listening], timeout: 3)
+        let port = try XCTUnwrap(listener.port)
+        listener.cancel()
+        await fulfillment(of: [closed], timeout: 3)
+
+        let failed = expectation(description: "Report the refused port before the connection deadline")
+        let exchange = PairingExchange(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp),
+                                       coordinator: PairingApprovalCoordinator(ownID: "phone"),
+                                       ownID: "phone", name: "QA phone", initiator: true)
+        exchange.onFailure = { error in
+            XCTAssertEqual(error as? PairingExchange.ExchangeError, .pairingPortClosed)
+            failed.fulfill()
+        }
+        exchange.start(nearby: true)
+        await fulfillment(of: [failed], timeout: 3)
+        XCTAssertFalse(exchange.reachedPeer)
+    }
+
+    func testNearbyDialDistinguishesPrivacyFromOrdinaryWaiting() {
+        XCTAssertEqual(PairingExchange.nearbyDialError(.dns(Int32(kDNSServiceErr_PolicyDenied)), reason: nil), .localNetworkDenied)
+        XCTAssertEqual(PairingExchange.nearbyDialError(.posix(.ENETDOWN), reason: .localNetworkDenied), .localNetworkDenied)
+        XCTAssertNil(PairingExchange.nearbyDialError(.posix(.ENETDOWN), reason: .notAvailable))
+    }
+
     func testRealSocketExchangeDerivesSameCodeAndPersistsAfterBothApprovals() async throws {
         let listening = expectation(description: "listener ready")
         let paired = expectation(description: "both approvals completed"); paired.expectedFulfillmentCount = 2

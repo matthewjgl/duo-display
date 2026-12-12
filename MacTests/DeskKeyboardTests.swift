@@ -2,10 +2,9 @@ import XCTest
 import SwiftUI
 import AVFoundation
 
-/// Desk Mode keyboard: key semantics, modifier/fn state, repeat/cancel rules,
-/// strict admission of allowlisted physical keys, injector output, capability
-/// gating, layout plan, and macOS-hosted renders of the SAME shared views used
-/// on iOS (ImageRenderer; not an iOS simulator or device capture).
+/// Control Deck keyboard: key semantics, modifier/fn state, repeat/cancel
+/// rules, strict admission of allowlisted physical keys, injector output and
+/// capability gating. Layout, toolbar and renders are in ControlDeckTests.
 @MainActor final class DeskKeyboardTests: XCTestCase {
     private func key(_ id: String) -> DeskKey {
         let all = DeskKeyboardLayout.functionRow + DeskKeyboardLayout.mainRows.flatMap { $0 } + DeskKeyboardLayout.bottomRow
@@ -84,11 +83,11 @@ import AVFoundation
         var gate = KeyboardAdmission(), seq = 0
         let focus = KeyboardFocusReport(token: "f", kind: .editable, interaction: 1)
         let combos: [[DeskModifier]] = [[], [.shift], [.command], [.control], [.option], [.shift, .command], [.control, .option, .command]]
-        for fn in [false, true] { for combo in combos { for k in allKeys {
+        for systemKeys in [false, true] { for fn in [false, true] { for combo in combos { for k in allKeys {
             var s = DeskKeyboardState()
             if fn { s.pressFn() }
             combo.forEach { s.pressModifier($0) }
-            guard let out = s.output(for: k) else { continue }
+            guard let out = s.output(for: k, systemKeys: systemKeys) else { continue }
             seq += 1
             let command: KeyboardCommand
             switch out {
@@ -96,9 +95,12 @@ import AVFoundation
             case .backspace: command = .init(sequence: seq, focus: "f", action: .backspace, text: nil, manual: true)
             case .enter: command = .init(sequence: seq, focus: "f", action: .enter, text: nil, manual: true)
             case .key(let n, let m): command = .init(sequence: seq, focus: "f", action: .key, text: nil, manual: true, key: n, modifiers: m)
+            case .system, .missionControl, .dictation:
+                XCTAssertTrue(systemKeys && !fn, "media outputs only without fn on a Mac with systemKeys")
+                continue
             }
             XCTAssertTrue(gate.accept(command, focus: focus, authenticated: true), "\(k.id) \(combo) fn=\(fn) -> \(out)")
-        } } }
+        } } } }
     }
 
     // MARK: Controller
@@ -287,116 +289,5 @@ import AVFoundation
     func testHapticKeyIntensityFollowsTheSavedLevel() {
         XCTAssertNil(PhoneHapticPolicy.keyIntensity(.off))
         XCTAssertLessThan(PhoneHapticPolicy.keyIntensity(.light)!, PhoneHapticPolicy.keyIntensity(.strong)!)
-    }
-
-    // MARK: Layout plan
-
-    static let windows: [(name: String, size: CGSize, insets: (CGFloat, CGFloat, CGFloat, CGFloat))] = [
-        ("iphone-16-portrait", CGSize(width: 393, height: 852), (59, 0, 34, 0)),
-        ("iphone-se-portrait", CGSize(width: 375, height: 667), (20, 0, 0, 0)),
-        ("iphone-16-landscape", CGSize(width: 852, height: 393), (0, 59, 21, 59)),
-        ("ipad-11-portrait", CGSize(width: 834, height: 1194), (24, 0, 20, 0)),
-        ("ipad-11-landscape", CGSize(width: 1194, height: 834), (24, 0, 20, 0)),
-        ("foldable-open-half", CGSize(width: 1000, height: 1421), (24, 0, 20, 0)),
-    ]
-
-    func testPlansAreNonOverlappingInsideSafeAreaWithUsableKeys() {
-        for w in Self.windows {
-            let plan = DeskLayoutPlan.make(size: w.size, insets: w.insets, video: CGSize(width: 1512, height: 982))
-            let safe = CGRect(x: w.insets.1, y: w.insets.0, width: w.size.width - w.insets.1 - w.insets.3,
-                              height: w.size.height - w.insets.0 - w.insets.2)
-            for r in [plan.video, plan.toolbar, plan.keyboard, plan.trackpad] {
-                XCTAssertTrue(safe.insetBy(dx: -0.5, dy: -0.5).contains(r), "\(w.name) \(r) outside \(safe)")
-            }
-            let parts = [plan.video, plan.toolbar, plan.keyboard, plan.trackpad]
-            for i in parts.indices { for j in parts.indices where j > i {
-                XCTAssertFalse(parts[i].insetBy(dx: 0.5, dy: 0.5).intersects(parts[j]), "\(w.name) overlap \(i)/\(j)")
-            } }
-            XCTAssertGreaterThanOrEqual(plan.keyHeight, DeskLayoutPlan.minimumKeyHeight, w.name)
-            XCTAssertGreaterThanOrEqual(plan.trackpad.height, DeskLayoutPlan.minimumTrackpadHeight - 12, w.name)
-            XCTAssertGreaterThan(plan.video.height, 120, w.name)
-            XCTAssertEqual(plan.keyboard.height, DeskKeyboardView.height(functionRow: plan.functionRow, keyHeight: plan.keyHeight), accuracy: 0.5)
-            let unit = (plan.keyboard.width - (DeskKeyboardLayout.rowUnits - 1) * DeskLayoutPlan.keySpacing) / DeskKeyboardLayout.rowUnits
-            XCTAssertGreaterThanOrEqual(unit, 20, "\(w.name): letter keys stay tappable")
-        }
-        let portrait = DeskLayoutPlan.make(size: CGSize(width: 393, height: 852), insets: (59, 0, 34, 0), video: CGSize(width: 1512, height: 982))
-        XCTAssertEqual(portrait.arrangement, .stacked); XCTAssertFalse(portrait.functionRow, "phone uses the fn layer for F-keys")
-        XCTAssertLessThan(portrait.video.maxY, portrait.keyboard.minY); XCTAssertLessThan(portrait.keyboard.maxY, portrait.trackpad.minY)
-        let land = DeskLayoutPlan.make(size: CGSize(width: 852, height: 393), insets: (0, 59, 21, 59), video: CGSize(width: 1512, height: 982))
-        XCTAssertEqual(land.arrangement, .sideBySide)
-        XCTAssertEqual(land.video.width / land.video.height, 1512.0 / 982.0, accuracy: 0.02, "landscape desktop keeps its aspect")
-        let ipad = DeskLayoutPlan.make(size: CGSize(width: 834, height: 1194), insets: (24, 0, 20, 0), video: CGSize(width: 1512, height: 982))
-        XCTAssertTrue(ipad.functionRow); XCTAssertLessThan(ipad.trackpad.width, ipad.keyboard.width, "laptop-style centred pad")
-    }
-
-    // MARK: Renders (macOS-hosted, shared components)
-
-    func testRenderSharedDeskComponents() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("build/desk-refinement-20261116/renders")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        var rendered = 0
-        for w in Self.windows {
-            for scheme in [ColorScheme.dark, .light] {
-                let controller = DeskKeyboardController()          // default: every modifier neutral
-                XCTAssertTrue(controller.state.active.isEmpty)
-                let plan = DeskLayoutPlan.make(size: w.size, insets: w.insets, video: CGSize(width: 1512, height: 982))
-                let view = DeskPreviewComposition(plan: plan, controller: controller, size: w.size)
-                    .environment(\.colorScheme, scheme)
-                try render(view, to: root.appendingPathComponent("\(w.name)-\(scheme == .dark ? "dark" : "light").png"))
-                rendered += 1
-            }
-        }
-        // One explicitly named sample of the transient armed state (⌘ tapped, waiting for its key).
-        let armed = DeskKeyboardController()
-        armed.press(key("mcommandL")); armed.release(key("mcommandL"))
-        let w = Self.windows[0]
-        let armedPlan = DeskLayoutPlan.make(size: w.size, insets: w.insets, video: CGSize(width: 1512, height: 982))
-        try render(DeskPreviewComposition(plan: armedPlan, controller: armed, size: w.size).environment(\.colorScheme, .dark),
-                   to: root.appendingPathComponent("state-command-armed-\(w.name)-dark.png")); rendered += 1
-        let large = DeskToolbar(status: "Secure input is protected. Use the Mac’s keyboard for this field.", nativeKeyboardEnabled: false,
-                                privacyAvailable: true, privacyOn: true, openNativeKeyboard: {}, togglePrivacy: {}, exit: {})
-            .padding(8).frame(width: 393).background(Color(nsColor: .windowBackgroundColor))
-            .environment(\.dynamicTypeSize, .accessibility3)
-        try render(large, to: root.appendingPathComponent("toolbar-accessibility3.png")); rendered += 1
-        XCTAssertEqual(rendered, Self.windows.count * 2 + 2)
-    }
-
-    private func render<V: View>(_ view: V, to url: URL) throws {
-        let renderer = ImageRenderer(content: view); renderer.scale = 2
-        let image = try XCTUnwrap(renderer.nsImage)
-        let bitmap = try XCTUnwrap(image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
-    }
-}
-
-/// Test-only composition of the real shared Desk views at their planned frames.
-/// The live video and UIKit trackpad gesture surface exist only on iOS; here the
-/// video is a labelled placeholder and the pad is the shared DeskTrackpadChrome.
-private struct DeskPreviewComposition: View {
-    let plan: DeskLayoutPlan
-    let controller: DeskKeyboardController
-    let size: CGSize
-    @Environment(\.colorScheme) private var scheme
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            (scheme == .dark ? Color.black : Color.white)
-            ZStack {
-                Color.black
-                LinearGradient(colors: [Color(red: 0.16, green: 0.28, blue: 0.5), Color(red: 0.05, green: 0.08, blue: 0.16)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .aspectRatio(1512.0 / 982.0, contentMode: .fit)
-                Text("Mac desktop (live video on iPhone)").font(.caption).foregroundColor(.white.opacity(0.7))
-            }
-            .frame(width: plan.video.width, height: plan.video.height).offset(x: plan.video.minX, y: plan.video.minY)
-            DeskToolbar(status: "Click a text field on your Mac to type.", nativeKeyboardEnabled: true, privacyAvailable: true,
-                        privacyOn: false, openNativeKeyboard: {}, togglePrivacy: {}, exit: {})
-                .frame(width: plan.toolbar.width, height: plan.toolbar.height).offset(x: plan.toolbar.minX, y: plan.toolbar.minY)
-            DeskKeyboardView(controller: controller, functionRow: plan.functionRow, keyHeight: plan.keyHeight)
-                .frame(width: plan.keyboard.width, height: plan.keyboard.height).offset(x: plan.keyboard.minX, y: plan.keyboard.minY)
-            DeskTrackpadChrome()
-                .frame(width: plan.trackpad.width, height: plan.trackpad.height).offset(x: plan.trackpad.minX, y: plan.trackpad.minY)
-        }
-        .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 }

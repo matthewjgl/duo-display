@@ -279,6 +279,7 @@ final class KeyboardSessionGuard {
 
 /// Local zoom and pan for the keyboard and the remote desktop.
 struct KeyboardZoomViewport {
+    var fitDesktop = false
     private(set) var zoom:CGFloat = 1
     private(set) var center = CGPoint(x:0.5,y:0.5)
     mutating func focus(_ region: CGRect?, fallback: CGPoint, content: CGRect = DisplayViewMapping.unit) {
@@ -295,7 +296,7 @@ struct KeyboardZoomViewport {
     func rect(video:CGSize,in bounds:CGRect)->CGRect? {
         guard video.width > 0,video.height > 0,bounds.width > 0,bounds.height > 0 else { return nil }
         let horizontal = bounds.width / video.width, vertical = bounds.height / video.height
-        let scale = max(horizontal, vertical) * zoom
+        let scale = (fitDesktop ? min(horizontal, vertical) : max(horizontal, vertical)) * zoom
         let size = CGSize(width: video.width * scale, height: video.height * scale)
         let x = size.width <= bounds.width ? bounds.midX - size.width / 2
             : min(bounds.minX,max(bounds.maxX-size.width,bounds.midX-center.x*size.width))
@@ -349,10 +350,10 @@ final class RemoteViewportState {
     private(set) var zoom = KeyboardZoomViewport()
     var manuallyZoomed: Bool { zoom.zoom > 1 }
 
-    func prepare(session: Data?) {
-        guard let session, self.session != session else { return }
+    func prepare(session: Data?, fitDesktop: Bool = false) {
+        guard let session, self.session != session || zoom.fitDesktop != fitDesktop else { return }
         self.session = session
-        zoom = KeyboardZoomViewport()
+        zoom = KeyboardZoomViewport(fitDesktop: fitDesktop)
     }
 
     /// A new physical panel or orientation gets its own framing. Temporary
@@ -361,7 +362,7 @@ final class RemoteViewportState {
         guard size.width > 0, size.height > 0, panelSize != size else { return }
         defer { panelSize = size }
         guard panelSize != nil else { return }
-        zoom = KeyboardZoomViewport()
+        zoom = KeyboardZoomViewport(fitDesktop: zoom.fitDesktop)
     }
 
     func pinch(_ factor: CGFloat, from origin: CGPoint, to destination: CGPoint,

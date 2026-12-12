@@ -68,4 +68,42 @@ final class CaptureSourceCheckTests: XCTestCase {
         }
     }
 
+    // MARK: SideExtend's own windows in Remote Control
+
+    private struct Window { let id: CGWindowID; let pid: pid_t? }
+    private let own: pid_t = 4_242
+    private let workspace: CGWindowID = 14_543
+    private func policy(workspace number: Int? = 14_543, childWindowsExcludable: Bool = true) -> OwnWindowCapturePolicy {
+        OwnWindowCapturePolicy(ownPID: own, workspaceWindowNumber: number, childWindowsExcludable: childWindowsExcludable)
+    }
+
+    func testOnlyTheWorkspaceWindowOfThisProcessIsAdmitted() {
+        let policy = policy()
+        XCTAssertTrue(policy.admits(windowID: workspace, pid: own))
+        XCTAssertFalse(policy.admits(windowID: 14_547, pid: own), "sheet, curtain or approval window")
+        XCTAssertTrue(policy.admits(windowID: 14_547, pid: 99), "other apps stay listed")
+        XCTAssertTrue(policy.admits(windowID: workspace, pid: 99), "another app's window with the same number")
+        XCTAssertFalse(policy.admits(windowID: 7, pid: nil), "unknown owner fails closed")
+    }
+
+    func testSideExtendStaysHiddenWithoutChildWindowExclusionOrAWindowNumber() {
+        for hidden in [policy(childWindowsExcludable: false), policy(workspace: nil), policy(workspace: 0), policy(workspace: -3)] {
+            XCTAssertNil(hidden.workspaceWindowID)
+            XCTAssertFalse(hidden.admits(windowID: workspace, pid: own))
+            XCTAssertFalse(hidden.admits(windowID: 0, pid: own))
+            XCTAssertTrue(hidden.admits(windowID: 12, pid: 99))
+        }
+    }
+
+    func testExceptionNeedsTheExactWindowNumberAndProcess() {
+        let windows = [Window(id: 14_547, pid: own), Window(id: workspace, pid: 99),
+                       Window(id: workspace, pid: own), Window(id: 3, pid: nil)]
+        let exception = policy().exception(in: windows, id: \.id, pid: \.pid)
+        XCTAssertEqual(exception?.id, workspace)
+        XCTAssertEqual(exception?.pid, own)
+
+        XCTAssertNil(policy().exception(in: windows.filter { $0.pid != own }, id: \.id, pid: \.pid), "missing lookup fails closed")
+        XCTAssertNil(policy().exception(in: [Window(id: workspace, pid: nil)], id: \.id, pid: \.pid))
+        XCTAssertNil(policy(childWindowsExcludable: false).exception(in: windows, id: \.id, pid: \.pid))
+    }
 }

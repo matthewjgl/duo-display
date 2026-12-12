@@ -32,6 +32,51 @@ import Combine
 
 @MainActor
 final class TrustedConnectionTests: XCTestCase {
+    func testSecondDisplayUsesAnotherQRAddressAndStopsAtAuthenticatedRefusal() async throws {
+        let macID = UUID().uuidString, phoneID = UUID().uuidString
+        let key = SymmetricKey(size: .bits256)
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: "SavedDisplay-\(UUID())"))
+        let phone = TrustedConnections(ownID: phoneID, lookup: { $0 == macID ? key : nil },
+                                       peers: { [macID] }, preferences: prefs)
+        let receiver = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(), deviceKind: "iPhone", fallbackServiceName: "QA")
+        let listener = try NWListener(using: PairedTransport.parameters(key: key, identity: PairedTransport.identity(macID, phoneID)),
+                                      on: try XCTUnwrap(NWEndpoint.Port(rawValue: PairedTransport.directPort(macID, phoneID))))
+        let listening = expectation(description: "TLS listener without a Bonjour advertisement")
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { listening.fulfill() }
+            if case .failed(let error) = state { XCTFail("\(error)"); listening.fulfill() }
+        }
+        let refusal = "This Mac already has a display session."
+        var requests = 0
+        listener.newConnectionHandler = { c in
+            Task { @MainActor in
+                defer { c.cancel() }
+                guard await TrustedConnections.ready(c) else { return }
+                var challenge = PairingChallenge(now: .now)
+                try? await TrustedConnections.send(["mac": macID, "nonce": challenge.nonce.base64EncodedString()], on: c)
+                // The address probe sends no request. Only the chosen endpoint
+                // receives the display command.
+                guard let message = try? await TrustedConnections.read(c) else { return }
+                let proof = (message["proof"] as? String).flatMap { Data(base64Encoded: $0) }
+                guard let proof, challenge.verify(proof, key: key, purpose: .connect, macID: macID,
+                                                  phoneID: phoneID, now: .now) else { return XCTFail("Missing paired display proof") }
+                requests += 1
+                try? await TrustedConnections.send(["accepted": false, "message": refusal], on: c)
+            }
+        }
+        defer { phone.shutdown(); receiver.stop(); listener.cancel() }
+        listener.start(queue: .main)
+        await fulfillment(of: [listening], timeout: 3)
+        phone.rememberDirectHosts(["192.0.2.171", "127.0.0.1"], for: macID)
+        XCTAssertTrue(phone.connectAfterPairing(macID, receiver: receiver))
+        let end = Date().addingTimeInterval(8)
+        while phone.lastFailure == nil && Date() < end { try await Task.sleep(nanoseconds: 25_000_000) }
+        XCTAssertEqual(phone.lastFailure, refusal)
+        XCTAssertNil(phone.result(for: macID))
+        XCTAssertNil(phone.awaitingPairedMac)
+        XCTAssertEqual(requests, 1)
+    }
+
     func testWidgetSnapshotNeedsAFreshPairedLANProofAndStartsNoSession() async throws {
         let key = SymmetricKey(size: .bits256)
         let suite = "WidgetSnapshotAuthorization-\(UUID())"
@@ -69,7 +114,9 @@ final class TrustedConnectionTests: XCTestCase {
         XCTAssertEqual(port.rawValue, PairedTransport.directPort("mac", "phone"),
                        "A QR-paired phone dials this pair-derived port when Bonjour is blocked")
         let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
-        let received = try await phone.requestWidgetSnapshot(from: "mac", endpoint: endpoint)
+        phone.rememberDirectHosts(["127.0.0.1"], for: "mac")
+        XCTAssertNil(phone.result(for: "mac"))
+        let received = try await phone.requestWidgetSnapshot(from: "mac")
         XCTAssertEqual(received, snapshot)
         XCTAssertEqual(requests, 1)
         do {
@@ -80,7 +127,7 @@ final class TrustedConnectionTests: XCTestCase {
         }
         allowed = false
         do {
-            _ = try await phone.requestWidgetSnapshot(from: "mac", endpoint: endpoint)
+            _ = try await phone.requestWidgetSnapshot(from: "mac")
             XCTFail("The phone should receive a denial without image bytes")
         } catch {
             XCTAssertEqual(error as? MacWidgetSnapshot.Failure, .init("Snapshots are turned off."))
@@ -158,6 +205,131 @@ final class TrustedConnectionTests: XCTestCase {
         }
         XCTAssertNil(mac.listeningPort(for: "missing"))
         XCTAssertNotNil(mac.listeningPort(for: "phone"))
+    }
+
+    private func waitUntil(_ seconds: Double = 6, _ predicate: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while !predicate() && Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
+    }
+
+    /// Pair ports fall inside the ephemeral range, so start from a pair whose port is free.
+    private func pairWithFreePort() async throws -> (mac: String, phone: String, port: NWEndpoint.Port) {
+        for _ in 0..<20 {
+            let mac = UUID().uuidString, phone = UUID().uuidString
+            let port = try XCTUnwrap(NWEndpoint.Port(rawValue: PairedTransport.directPort(mac, phone)))
+            if await TrustedConnections.portIsFree(port) { return (mac, phone, port) }
+        }
+        throw XCTSkip("No free pair port found")
+    }
+
+    /// A phone paired by address dials the pair-derived port when Bonjour is blocked.
+    func testHeldPairPortFallsBackThenReturnsOnceTheBlockerIsGone() async throws {
+        let key = SymmetricKey(size: .bits256)
+        let (macID, phoneID, pairPort) = try await pairWithFreePort()
+        let suite = "PairPortRecovery-\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let mac = TrustedConnections(ownID: macID, lookup: { $0 == phoneID ? key : nil }, peers: { [phoneID] },
+                                     preferences: preferences, pairPortRetry: 0.1)
+        let phone = TrustedConnections(ownID: phoneID, lookup: { $0 == macID ? key : nil }, preferences: preferences)
+        let blocker = try NWListener(using: .tcp, on: pairPort)
+        defer { blocker.cancel(); mac.shutdown(); phone.shutdown(); preferences.removePersistentDomain(forName: suite) }
+        blocker.newConnectionHandler = { $0.cancel() }
+        blocker.start(queue: .main)
+        try await waitUntil { if case .ready = blocker.state { return true }; return false }
+        mac.serve(name: "Pair port QA") { _, _, _ in "Unavailable" }
+        try await waitUntil { mac.listeningPort(for: phoneID) != nil }
+        let fallback = try XCTUnwrap(mac.listeningPort(for: phoneID), "A held pair port must not leave the phone unserved")
+        XCTAssertNotEqual(fallback, pairPort)
+        phone.rememberDirectHosts(["127.0.0.1"], for: macID)
+
+        blocker.cancel()
+        try await waitUntil(20) { mac.listeningPort(for: phoneID) == pairPort }
+        XCTAssertEqual(mac.listeningPort(for: phoneID), pairPort, "The Mac returns to the pair port once it is free")
+        let reached = await phone.verifiedSavedEndpoint(for: macID, before: ProcessInfo.processInfo.systemUptime + 3)
+        XCTAssertEqual(reached, .hostPort(host: "127.0.0.1", port: pairPort))
+    }
+
+    /// Foreground returns, wake and path changes refresh the listeners. A refresh keeps
+    /// a listener that still matches; a new key, new advertised state or removed pairing replaces it.
+    func testRefreshKeepsAMatchingListenerAndItsRequestButReplacesChangedTrust() async throws {
+        var key = SymmetricKey(size: .bits256), paired = true, state: String?
+        let (macID, phoneID, _) = try await pairWithFreePort()
+        let suite = "ListenerRefresh-\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let mac = TrustedConnections(ownID: macID, lookup: { paired && $0 == phoneID ? key : nil },
+                                     peers: { paired ? [phoneID] : [] }, preferences: preferences)
+        let phone = TrustedConnections(ownID: phoneID, lookup: { $0 == macID ? key : nil }, preferences: preferences)
+        defer { mac.shutdown(); phone.shutdown(); preferences.removePersistentDomain(forName: suite) }
+        func served() -> NWEndpoint? { mac.listeningPort(for: phoneID).map { .hostPort(host: "127.0.0.1", port: $0) } }
+        let image = try XCTUnwrap(MacScreenPreview.fixtureImage())
+        let jpeg = try XCTUnwrap(MacScreenPreview.jpeg(image))
+        let capturedAt = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: jpeg, capturedAt: capturedAt))
+        var held: CheckedContinuation<Void, Never>?
+        var holdNext = true
+        mac.widgetSnapshotHandler = { _ in
+            if holdNext { holdNext = false; await withCheckedContinuation { held = $0 } }
+            return .success(snapshot)
+        }
+        mac.serve(name: "Refresh QA", availability: { state }) { _, _, _ in "Unavailable" }
+        try await waitUntil { served() != nil }
+        let first = try XCTUnwrap(served())
+
+        let inFlight = Task { try await phone.requestWidgetSnapshot(from: macID, endpoint: first) }
+        try await waitUntil { held != nil }
+        XCTAssertNotNil(held, "The request reached the handler")
+        mac.recoverAfterEnvironmentChange()
+        XCTAssertEqual(served(), first, "A matching listener stays up through a refresh")
+        held?.resume()
+        let delivered = try await inFlight.value
+        XCTAssertEqual(delivered, snapshot, "An authenticated request in flight survives the refresh")
+
+        key = SymmetricKey(size: .bits256)
+        mac.recoverAfterEnvironmentChange()
+        XCTAssertNil(mac.listeningPort(for: phoneID), "A rotated key retires the old listener")
+        try await waitUntil { served() != nil }
+        let rotated = try await phone.requestWidgetSnapshot(from: macID, endpoint: try XCTUnwrap(served()))
+        XCTAssertEqual(rotated, snapshot)
+
+        state = "Screen Recording permission needed"
+        mac.recoverAfterEnvironmentChange()
+        XCTAssertNil(mac.listeningPort(for: phoneID), "A changed advertised state replaces the signed record")
+        try await waitUntil { served() != nil }
+        XCTAssertNotNil(served())
+
+        paired = false
+        mac.recoverAfterEnvironmentChange()
+        XCTAssertNil(mac.listeningPort(for: phoneID), "A removed pairing has no listener")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(mac.listeningPort(for: phoneID))
+    }
+
+    /// A long-lived listener accepts at most 8 connections at once. Failed handshakes
+    /// must free their place, or the listener eventually refuses its own phone.
+    func testFailedHandshakesDoNotUseUpALongLivedListener() async throws {
+        let key = SymmetricKey(size: .bits256)
+        let (macID, phoneID, _) = try await pairWithFreePort()
+        let suite = "CandidateLimit-\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let mac = TrustedConnections(ownID: macID, lookup: { $0 == phoneID ? key : nil }, peers: { [phoneID] },
+                                     preferences: preferences)
+        let phone = TrustedConnections(ownID: phoneID, lookup: { $0 == macID ? key : nil }, preferences: preferences)
+        let wrongKey = SymmetricKey(size: .bits256)
+        let stranger = TrustedConnections(ownID: phoneID, lookup: { _ in wrongKey }, preferences: preferences)
+        defer { mac.shutdown(); phone.shutdown(); stranger.shutdown(); preferences.removePersistentDomain(forName: suite) }
+        let image = try XCTUnwrap(MacScreenPreview.fixtureImage())
+        let jpeg = try XCTUnwrap(MacScreenPreview.jpeg(image))
+        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: jpeg, capturedAt: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))))
+        mac.widgetSnapshotHandler = { _ in .success(snapshot) }
+        mac.serve(name: "Candidate QA") { _, _, _ in "Unavailable" }
+        try await waitUntil { mac.listeningPort(for: phoneID) != nil }
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: try XCTUnwrap(mac.listeningPort(for: phoneID)))
+        for _ in 0..<10 {
+            do { _ = try await stranger.requestWidgetSnapshot(from: macID, endpoint: endpoint); XCTFail("A wrong key must not be answered") } catch {}
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let delivered = try await phone.requestWidgetSnapshot(from: macID, endpoint: endpoint)
+        XCTAssertEqual(delivered, snapshot, "The paired phone is still admitted after failed handshakes")
     }
     func testPhoneRequestStartsAuthenticatedReceiverAndCarriesTouch() async throws {
         let key = try await approvedPairKey()

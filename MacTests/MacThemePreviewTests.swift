@@ -25,7 +25,7 @@ import CoreImage.CIFilterBuiltins
         let (bitmap, size) = try renderHosted(view, width: width, name: "card-in-light-window")
 
         let inside = pixel(bitmap, x: width - 20 - 8, y: size.height / 2)
-        let card = (14, 21, 31) // MacTheme.card, 0.055/0.082/0.122
+        let card = (14, 16, 24) // StudioPalette.tile
         XCTAssertEqual(Double(inside.0), Double(card.0), accuracy: 8)
         XCTAssertEqual(Double(inside.1), Double(card.1), accuracy: 8)
         XCTAssertEqual(Double(inside.2), Double(card.2), accuracy: 8)

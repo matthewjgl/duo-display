@@ -47,7 +47,13 @@ struct AdvancedStreamingSettings: View {
                     }
                 }
             } header: { Label("Network", systemImage: "network") } footer: {
-                Text("Use Auto for cellular. A fixed port (1024–65535) is for networks that can reach this iPhone directly. Tailscale preference uses an existing VPN route. Remote pairing still uses your configured relay.")
+                Text("Use Auto for cellular. A fixed port (1024–65535) is for networks that can reach this iPhone directly. Prefer Tailscale favors an existing VPN route when available.")
+            }
+
+            Section {
+                TailscaleSetupOptions()
+            } header: {
+                Label("Tailscale for Away from Home", systemImage: "lock.shield")
             }
 
             Section {
@@ -119,5 +125,25 @@ struct AdvancedStreamingSettings: View {
                 .accessibilityLabel(title)
                 .accessibilityValue(label ?? "\(value.wrappedValue) \(unit)")
         }
+    }
+}
+
+struct TailscaleSetupOptions: View {
+    @AppStorage(RemoteAccess.requireTailscaleKey) private var requireTailscale = false
+
+    private static let appStore = URL(string: "https://apps.apple.com/app/tailscale/id1470499037")!
+
+    var body: some View {
+        Text("To use Tailscale’s post-quantum protection, install version \(RemoteAccess.tailscalePostQuantumMinimumVersion) or later on both devices. On your Mac, open Remote Control in SideExtend for the installer or update instructions.")
+            .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Link(destination: Self.appStore) {
+            Label("Get or Update Tailscale", systemImage: "arrow.up.right.square")
+                .frame(minHeight: 44, alignment: .leading)
+        }
+        Text("Sign in to the same Tailscale network on both devices and approve the VPN prompts. Set up a SideExtend relay on your Mac, then pair for Away from Home.")
+            .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Toggle("Require Tailscale for Away from Home", isOn: $requireTailscale)
+        Text("When required, the stream uses Tailscale. The configured relay still handles encrypted pairing and connection setup. SideExtend can’t verify installed versions or the handshake.")
+            .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 }

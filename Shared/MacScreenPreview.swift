@@ -31,9 +31,45 @@ struct MacWidgetSnapshot: Equatable {
     }
 
     struct Failure: Error, Equatable {
+        /// Where a refresh stopped. A message from the Mac is `.declined`.
+        enum Kind: Equatable {
+            case previewsOff, notSelected, privacyScreen, changed, unreachable, timedOut, unsupported, declined, failed
+
+            /// A few words for a status badge; `message` has the full reason.
+            var headline: String {
+                switch self {
+                case .previewsOff: return "Previews off"
+                case .notSelected, .changed: return "Try again"
+                case .privacyScreen: return "Privacy Screen on"
+                case .unreachable: return "Not reachable"
+                case .timedOut: return "Timed out"
+                case .unsupported: return "Update Mac app"
+                case .declined: return "Unavailable on Mac"
+                case .failed: return "Couldn’t refresh"
+                }
+            }
+        }
+
+        let kind: Kind
         let message: String
-        init(_ message: String) { self.message = message }
+        var isTransportFailure: Bool { kind == .unreachable || kind == .timedOut }
+
+        init(_ message: String, kind: Kind = .declined) {
+            self.message = message
+            self.kind = kind
+        }
     }
+}
+
+/// How one request for a new screen preview ended.
+enum MacPreviewRefreshResult: Equatable {
+    case updated
+    /// The stored preview is under 30 seconds old.
+    case current
+    /// Another refresh for this Mac is already running.
+    case busy
+    case cancelled
+    case failed(MacWidgetSnapshot.Failure)
 }
 
 enum MacScreenPreview {

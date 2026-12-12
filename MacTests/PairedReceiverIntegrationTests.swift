@@ -258,3 +258,234 @@ extension PairedReceiverIntegrationTests {
         XCTAssertTrue(receiver.connected)
     }
 }
+
+/// A Disconnect the user taps keeps the cable disconnected: the Mac's own USB
+/// dials (plug-in auto-connect, moving a Wi-Fi session onto the cable) are
+/// turned away until the user chooses the cable again. An unexpected drop
+/// keeps reconnecting as before. usbmux-forwarded cable sockets reach the
+/// phone from loopback, so a loopback dial here stands in for the Mac's USB
+/// dial and a TLS-PSK paired dial stands in for Second Display.
+final class CableHoldTests: XCTestCase {
+    private var receivers: [StreamReceiver] = []
+    private var sockets: [NWConnection] = []
+
+    override func tearDown() {
+        sockets.forEach { $0.cancel() }
+        receivers.forEach { receiver in
+            let stopped = expectation(description: "receiver stopped")
+            receiver.stop { stopped.fulfill() }
+            wait(for: [stopped], timeout: 5)
+        }
+        super.tearDown()
+    }
+
+    func testUserDisconnectHoldsTheCableThroughSecondDisplayUntilCableIsChosenAgain() throws {
+        let (receiver, port) = makeReceiver()
+
+        // Cable Mode connects.
+        let cable = dialUSB(port)
+        XCTAssertNotNil(firstHello(cable), "the receiver greets the Mac's USB dial")
+        XCTAssertTrue(waitUntil { receiver.connected }, "the USB session is live")
+        XCTAssertFalse(receiver.isCableHeld())
+
+        // The user taps Disconnect (DisplayViewSwitcher: holdCable, then disconnect).
+        let disconnected = expectation(description: "user disconnect finished")
+        receiver.holdCable()
+        receiver.disconnectForUser { disconnected.fulfill() }
+        let goodbye = readFrames(cable, timeout: 5) { $0["type"] as? String == "closing" }
+        let closing = try XCTUnwrap(goodbye.objects.last { $0["type"] as? String == "closing" })
+        XCTAssertEqual(closing["cableHold"] as? Bool, true, "the Mac is told to leave the cable alone")
+        wait(for: [disconnected], timeout: 5)
+        XCTAssertFalse(receiver.connected)
+
+        // The Mac's plug-in auto-connect dials again while the cable stays plugged in.
+        for attempt in 1...2 {
+            let redial = try dialWhenListening(port)
+            let reply = readFrames(redial, timeout: 5) { _ in false }
+            XCTAssertTrue(reply.closed, "redial \(attempt) is closed")
+            XCTAssertFalse(reply.objects.contains { $0["type"] as? String == "hello" },
+                           "redial \(attempt) never gets a session")
+            XCTAssertEqual(reply.objects.first?["type"] as? String, "closing")
+            XCTAssertEqual(reply.objects.first?["cableHold"] as? Bool, true)
+        }
+        XCTAssertFalse(waitUntil(0.5) { receiver.connected }, "it stays disconnected")
+        XCTAssertTrue(receiver.isCableHeld())
+
+        // Second Display starts on the paired route (as after the mode picker).
+        let key = SymmetricKey(size: .bits256)
+        let ready = expectation(description: "paired listener ready")
+        var pairedPort: NWEndpoint.Port?
+        try receiver.startPairedStream(key: key, identity: "cable-hold-second-display", onReady: { pairedPort = $0; ready.fulfill() })
+        wait(for: [ready], timeout: 5)
+        let secondDisplay = NWConnection(host: "127.0.0.1", port: try XCTUnwrap(pairedPort),
+                                         using: PairedTransport.parameters(key: key, identity: "cable-hold-second-display"))
+        secondDisplay.start(queue: DispatchQueue(label: "cable-hold.second-display")); sockets.append(secondDisplay)
+        let pairedHello = try XCTUnwrap(firstHello(secondDisplay), "Second Display starts")
+        XCTAssertEqual(pairedHello["cableHold"] as? Bool, true, "the Mac is told not to move it onto USB")
+        XCTAssertTrue(waitUntil { receiver.connected })
+
+        // The Mac tries to move Second Display onto the cable anyway.
+        let upgrade = dialUSB(port)
+        let refused = readFrames(upgrade, timeout: 5) { _ in false }
+        XCTAssertTrue(refused.closed)
+        XCTAssertTrue(refused.objects.isEmpty, "a cable upgrade is refused without ending the session")
+        XCTAssertTrue(receiver.connected, "Second Display keeps running")
+        XCTAssertTrue(stillOpen(secondDisplay), "the Second Display socket is still the live session")
+
+        // The user ends Second Display and explicitly chooses Cable Mode again.
+        let ended = expectation(description: "second display ended")
+        receiver.holdCable()
+        receiver.disconnectForUser { ended.fulfill() }
+        wait(for: [ended], timeout: 5)
+        receiver.releaseCable()
+        XCTAssertFalse(receiver.isCableHeld())
+        let hello = try XCTUnwrap(helloFromRetryingDial(port), "Cable Mode reconnects normally")
+        XCTAssertNil(hello["cableHold"])
+        XCTAssertTrue(waitUntil { receiver.connected })
+    }
+
+    func testUnexpectedCableDropStillReconnectsWithoutAHold() throws {
+        let (receiver, port) = makeReceiver()
+        let cable = dialUSB(port)
+        XCTAssertNotNil(firstHello(cable))
+        XCTAssertTrue(waitUntil { receiver.connected })
+
+        cable.forceCancel()   // the link drops; nobody tapped Disconnect
+        XCTAssertFalse(receiver.isCableHeld())
+        let redial = try dialWhenListening(port)
+        let hello = try XCTUnwrap(firstHello(redial), "the Mac's reconnect is adopted")
+        XCTAssertNil(hello["cableHold"])
+        XCTAssertTrue(waitUntil { receiver.connected })
+        XCTAssertFalse(receiver.isCableHeld())
+    }
+
+    func testClosingReleasesTheListeningPortBeforeCompleting() throws {
+        let (receiver, port) = makeReceiver()
+        receiver.retryDiscovery()
+        receiver.retryDiscovery()
+        let stopped = expectation(description: "receiver stopped")
+        receiver.stop { stopped.fulfill() }
+        wait(for: [stopped], timeout: 5)
+
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let rebind = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
+        rebind.newConnectionHandler = { $0.cancel() }
+        let settled = expectation(description: "rebind settled")
+        var bound = false
+        rebind.stateUpdateHandler = { state in
+            switch state {
+            case .ready: bound = true; settled.fulfill()
+            case .failed: settled.fulfill()
+            default: break
+            }
+        }
+        rebind.start(queue: DispatchQueue(label: "cable-hold.rebind"))
+        wait(for: [settled], timeout: 5)
+        rebind.cancel()
+        XCTAssertTrue(bound, "the port is free when stop() completes")
+    }
+
+    // MARK: - Helpers
+
+    private func makeReceiver() -> (StreamReceiver, UInt16) {
+        let receiver = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(), deviceKind: "iPhone",
+                                      fallbackServiceName: "Cable Hold QA " + UUID().uuidString.prefix(6))
+        receiver.setPanel(pixelsWide: 1170, pixelsHigh: 2532, scale: 3)
+        let port = ReceiverRobustnessTests.freePort()
+        receiver.start(port: port)
+        receivers.append(receiver)
+        Thread.sleep(forTimeInterval: 0.5)
+        return (receiver, port)
+    }
+
+    private func dialUSB(_ port: UInt16) -> NWConnection {
+        let c = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+        c.start(queue: DispatchQueue(label: "cable-hold.usb"))
+        sockets.append(c)
+        return c
+    }
+
+    /// The listener restarts after a disconnect; dial once it accepts again.
+    private func dialWhenListening(_ port: UInt16) throws -> NWConnection {
+        for _ in 0..<40 {
+            let c = dialUSB(port)
+            let ready = DispatchSemaphore(value: 0)
+            var ok = false
+            c.stateUpdateHandler = { state in
+                switch state {
+                case .ready: ok = true; ready.signal()
+                case .failed, .waiting, .cancelled: ready.signal()
+                default: break
+                }
+            }
+            _ = ready.wait(timeout: .now() + 1)
+            c.stateUpdateHandler = nil
+            if ok { return c }
+            c.cancel()
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        struct ListenerDidNotReturn: Error {}
+        throw ListenerDidNotReturn()
+    }
+
+    /// Dials like the Mac's auto-connect, which retries while the phone's
+    /// listener restarts after a disconnect.
+    private func helloFromRetryingDial(_ port: UInt16, attempts: Int = 20) -> [String: Any]? {
+        for _ in 0..<attempts {
+            let c = dialUSB(port)
+            if let hello = readFrames(c, timeout: 1, until: { $0["type"] as? String == "hello" })
+                .objects.first(where: { $0["type"] as? String == "hello" }) { return hello }
+            c.cancel()
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        return nil
+    }
+
+    private func firstHello(_ c: NWConnection) -> [String: Any]? {
+        readFrames(c, timeout: 5) { $0["type"] as? String == "hello" }.objects.first { $0["type"] as? String == "hello" }
+    }
+
+    private func stillOpen(_ c: NWConnection) -> Bool {
+        !readFrames(c, timeout: 0.5) { _ in false }.closed
+    }
+
+    /// Runs on the main thread, where the receiver publishes `connected`.
+    private func waitUntil(_ timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        return condition()
+    }
+
+    /// Reads length-prefixed JSON frames until `until` returns true, EOF, or timeout.
+    private func readFrames(_ c: NWConnection, timeout: TimeInterval,
+                            until: @escaping ([String: Any]) -> Bool) -> (objects: [[String: Any]], closed: Bool) {
+        var buffer = Data(), objects: [[String: Any]] = [], closed = false
+        let done = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        func next() {
+            c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { data, _, complete, error in
+                lock.lock(); defer { lock.unlock() }
+                if let data { buffer.append(data) }
+                while buffer.count >= 4 {
+                    let n = buffer.prefix(4).withUnsafeBytes { Int(UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self))) }
+                    guard buffer.count >= 4 + n else { break }
+                    let payload = buffer.subdata(in: (buffer.startIndex + 4)..<(buffer.startIndex + 4 + n))
+                    buffer = Data(buffer.dropFirst(4 + n))
+                    if let o = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
+                        objects.append(o); if until(o) { done.signal(); return }
+                    }
+                }
+                if complete || error != nil { closed = true; done.signal(); return }
+                next()
+            }
+        }
+        next()
+        _ = done.wait(timeout: .now() + timeout)
+        lock.lock(); defer { lock.unlock() }
+        return (objects, closed)
+    }
+}

@@ -393,9 +393,9 @@ struct RemoteBitrateRecovery {
     private var lastFeedback = -Double.infinity
     private var healthySince: Double?
 
-    init(needsReceiverFeedback: Bool = false) {
+    init(needsReceiverFeedback: Bool = false, localDesktop: Bool = false) {
         self.needsReceiverFeedback = needsReceiverFeedback
-        step = needsReceiverFeedback ? 2 : 0
+        step = needsReceiverFeedback && !localDesktop ? 2 : 0
     }
 
     func target(_ base: Int) -> Int {

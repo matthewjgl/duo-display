@@ -209,10 +209,6 @@ extension MacHomeWidgetState {
 // MARK: - Connect
 
 extension MacHomeWidgetState {
-    /// Whether the app has verified the Mac on the local network right now.
-    enum LANProof { case unknown, positive, negative }
-    /// What the phone's own network path says, once it has said anything.
-    enum PhonePath { case unknown, local, cellularOnly }
     enum ConnectDecision: Equatable {
         case wait
         case route(DesktopConnectionRoute)
@@ -220,29 +216,13 @@ extension MacHomeWidgetState {
 
     /// How long Connect waits for cable proof when the phone may be plugged in.
     static let cableProofWait: TimeInterval = 1.2
-    /// How long Connect waits for a LAN answer before it leaves Wi-Fi. The
-    /// cable wait runs inside it, not after it.
-    static let lanProofWait: TimeInterval = 1.5
-
-    /// Connect's single route, or `.wait` while proof may still arrive.
-    /// `elapsed` counts from the tap. In order: proven cable; while the phone
-    /// charges, a short wait for that proof; Wi-Fi when the Mac has no relay;
-    /// a current LAN answer; Away from Home at once when the phone is on
-    /// cellular only or the last Wi-Fi check failed; otherwise a short wait
-    /// for a LAN answer, then Away from Home. Nothing falls back afterwards.
-    static func connectBest(elapsed: TimeInterval, cableVerified: Bool, mayHaveCable: Bool, lanProof: LANProof,
-                            wifi: Reading, relayConfigured: Bool, phone: PhonePath) -> ConnectDecision {
+    /// A possible cable gets a short window to prove itself. The Wi-Fi
+    /// connection then checks Bonjour and saved addresses before relay fallback.
+    static func connectBest(elapsed: TimeInterval, cableVerified: Bool, mayHaveCable: Bool,
+                            cellularOnly: Bool, relayConfigured: Bool) -> ConnectDecision {
         if cableVerified { return .route(.usb) }
         if mayHaveCable && elapsed < cableProofWait { return .wait }
-        if !relayConfigured { return .route(.wifi) }
-        switch lanProof {
-        case .positive: return .route(.wifi)
-        case .negative: return .route(.awayFromHome)
-        case .unknown: break
-        }
-        if phone == .cellularOnly { return .route(.awayFromHome) }
-        if case .notReady = wifi { return .route(.awayFromHome) }
-        return elapsed < lanProofWait ? .wait : .route(.awayFromHome)
+        return .route(cellularOnly && relayConfigured ? .awayFromHome : .wifi)
     }
 }
 
@@ -291,8 +271,8 @@ struct MacWidgetActionTile: Equatable {
     let url: URL
 
     /// Each mode keeps the app's own rules: Control Desktop picks the best
-    /// route, Away from Home needs a relay, Trackpad is Wi-Fi only and its Mac
-    /// support is learned only on tap, Second Display uses Wi-Fi or the relay.
+    /// route, Away from Home needs a relay, and Trackpad and Second Display
+    /// can use Wi-Fi or the relay. Trackpad support is checked on connection.
     /// A mode that cannot run says so and still opens the app, where the
     /// existing message explains it.
     init(_ quick: MacQuickAction, state: MacHomeWidgetState?, now: Date) {
@@ -311,6 +291,7 @@ struct MacWidgetActionTile: Equatable {
         case .trackpad:
             switch state.reading(.wifi, at: now) {
             case .ready: (detail, tone) = ("Ready on Wi-Fi", .ready)
+            case _ where state.relaySetUp == true: (detail, tone) = ("Check in app", .attention)
             case .notReady: (detail, tone) = ("Needs Wi-Fi", .unavailable)
             case .stale: (detail, tone) = ("Check in app", .attention)
             default: (detail, tone) = ("Wi-Fi only", .idle)

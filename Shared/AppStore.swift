@@ -7,8 +7,11 @@ import Foundation
 
 enum AppStore {
     static let iOSAppID = "6830472572"
-    /// SideExtend is currently distributed through TestFlight, not a public listing.
+    #if SIDEEXTEND_APP_STORE && !DEBUG
+    static let isPubliclyAvailable = true
+    #else
     static let isPubliclyAvailable = false
+    #endif
     /// Public TestFlight invite for the beta group (see TESTFLIGHT.md). It
     /// opens TestFlight, which offers the newest build to install.
     static let testFlightURL = URL(string: "https://testflight.apple.com/join/JkWMAuVD")!

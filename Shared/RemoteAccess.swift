@@ -77,6 +77,19 @@ enum RemoteAccess {
     enum Failure: Error { case missingSession }
     static let serverDefaultsKey = "duo.remote.server.v1"
     static let macEnabledKey = "duo.remote.macEnabled.v1"
+    static let requireTailscaleKey = "sideextend.remote.requireTailscale.v1"
+    static let tailscalePostQuantumMinimumVersion = "1.106.3"
+
+    static func isTailscaleAddress(_ address: String) -> Bool {
+        guard !address.contains("%") else { return false }
+        if let ipv4 = IPv4Address(address) {
+            return ipv4.rawValue[0] == 100 && ipv4.rawValue[1] & 0xc0 == 0x40
+        }
+        if let ipv6 = IPv6Address(address) {
+            return ipv6.rawValue.starts(with: [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0])
+        }
+        return false
+    }
 
     /// Keys derived from a pairing key, one per purpose. The pairing key itself
     /// never leaves Keychain and is never used directly on the internet path.
@@ -136,7 +149,24 @@ enum RemoteAccess {
         tcp.noDelay = true
         let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.serviceClass = .interactiveVideo
+        // Reach the peer over AWDL when the access point isolates clients, as
+        // PairedTransport does. TLS-PSK still admits only the paired device.
+        parameters.includePeerToPeer = true
         return parameters
+    }
+
+    static func localStreamServiceName(session: Data) -> String {
+        PairedTransport.streamService("remote:" + Keys.hex(session, session.count))
+    }
+
+    /// The peer can offer a Bonjour rendezvous for the negotiated stream. The
+    /// name is derived from the session and the dial still authenticates TLS.
+    static func localStreamEndpoint(peer: NWEndpoint, session: Data, advertised: Bool,
+                                    interfaceName: String?) -> NWEndpoint {
+        guard advertised, let interfaceName,
+              interfaceName.hasPrefix("awdl") || interfaceName.hasPrefix("llw") else { return peer }
+        return .service(name: localStreamServiceName(session: session),
+                        type: PairedTransport.serviceType, domain: "local.", interface: nil)
     }
 
     /// Rendezvous/relay service location. Not a secret and not authorization.
@@ -224,7 +254,31 @@ enum RemoteAccess {
 struct RemoteSignal: Equatable {
     /// `probe`/`probeOK`: an already-paired phone verifies, with its EXISTING key,
     /// that the Mac on a newly scanned relay holds the same key (no session starts).
-    enum Kind: String { case connect, extend, accepted, declined, probe, probeOK }
+    /// `preview`: the phone asks the Mac to carry one authenticated screen-preview
+    /// exchange (`widgetSnapshotV1` over the pairing's TLS-PSK) through the relay.
+    enum Kind: String {
+        case connect, extend, trackpad, accepted, declined, probe, probeOK, preview
+
+        init(mode: RemoteAccess.Mode) {
+            switch mode {
+            case .desktop: self = .connect
+            case .secondDisplay: self = .extend
+            case .trackpad: self = .trackpad
+            }
+        }
+
+        var requestedMode: RemoteAccess.Mode? {
+            switch self {
+            case .connect: return .desktop
+            case .extend: return .secondDisplay
+            case .trackpad: return .trackpad
+            case .accepted, .declined, .probe, .probeOK, .preview: return nil
+            }
+        }
+
+        /// Sent by the phone to start something; every other kind answers one.
+        var isRequest: Bool { requestedMode != nil || self == .probe || self == .preview }
+    }
     var kind: Kind
     var from: String
     var to: String
@@ -236,6 +290,10 @@ struct RemoteSignal: Equatable {
     /// accepted/declined: the nonce of the connect request being answered.
     var replyTo: Data?
     var supportsSecondDisplay: Bool? = nil
+    var supportsTrackpad: Bool? = nil
+    /// probeOK: the Mac answers `preview` requests.
+    var supportsPreview: Bool? = nil
+    var requiresTailscale = false
 
     enum Failure: Error, Equatable { case malformed, wrongKeyOrRoute, expired, replayed, wrongPeer }
 
@@ -246,6 +304,9 @@ struct RemoteSignal: Equatable {
         if let reason { object["r"] = String(reason.prefix(200)) }
         if let replyTo { object["q"] = replyTo.base64EncodedString() }
         if let supportsSecondDisplay { object["e"] = supportsSecondDisplay }
+        if let supportsTrackpad { object["pad"] = supportsTrackpad }
+        if let supportsPreview { object["snap"] = supportsPreview }
+        if requiresTailscale { object["tailscale"] = true }
         let plain = try JSONSerialization.data(withJSONObject: object)
         let box = try ChaChaPoly.seal(plain, using: keys.signal, authenticating: Self.aad(route))
         return box.combined.base64EncodedString()
@@ -268,10 +329,12 @@ struct RemoteSignal: Equatable {
         guard replay.admit(nonce, now: now) else { throw Failure.replayed }
         let candidates = (o["c"] as? [String] ?? []).prefix(8).filter { $0.utf8.count <= 64 }
         let replyTo = (o["q"] as? String).flatMap { Data(base64Encoded: $0) }
-        if kind != .connect && kind != .extend && kind != .probe { guard replyTo?.count == 16 else { throw Failure.malformed } }
+        if !kind.isRequest { guard replyTo?.count == 16 else { throw Failure.malformed } }
         return RemoteSignal(kind: kind, from: from, to: to, nonce: nonce, timestamp: ts,
                             candidates: Array(candidates), reason: o["r"] as? String, replyTo: replyTo,
-                            supportsSecondDisplay: o["e"] as? Bool)
+                            supportsSecondDisplay: o["e"] as? Bool, supportsTrackpad: o["pad"] as? Bool,
+                            supportsPreview: o["snap"] as? Bool,
+                            requiresTailscale: o["tailscale"] as? Bool == true)
     }
 
     static func aad(_ route: String) -> Data { Data("SideExtend signal v1\0".utf8) + Data(route.utf8) }
@@ -590,7 +653,7 @@ final class RemoteSplice: @unchecked Sendable {
         }
     }
 
-    /// Direct path: an already-ready plain TCP connection to the peer.
+    /// Direct path: an already-ready network connection to the peer.
     static func direct(remote: NWConnection, local: NWConnection, onEnd: EndHandler? = nil) -> RemoteSplice {
         let splice = RemoteSplice(direct: true, onJoined: nil, onEnd: onEnd)
         splice.legs = [remote, local]

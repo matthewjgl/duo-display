@@ -7,6 +7,7 @@ import CryptoKit
 /// never authorize saving a key.
 enum SecurePairingKeyStore {
     private static let service = "com.matthewjgl.duodisplay.paired-peers.v1"
+    private static let peersKey = "duo.securePeers.v1"
     enum StoreError: Error { case invalidPeer, invalidKey, keychain(OSStatus) }
 
     private static func query(peerID: String) throws -> [String: Any] {
@@ -32,10 +33,19 @@ enum SecurePairingKeyStore {
 
     private static func remember(_ peer: String) {
         TrustedPeerRegistry.approvedAgain(peer)
-        var peers = Set(UserDefaults.standard.stringArray(forKey: "duo.securePeers.v1") ?? [])
+        var peers = Set(UserDefaults.standard.stringArray(forKey: peersKey) ?? [])
         peers.insert(peer)
-        UserDefaults.standard.set(Array(peers), forKey: "duo.securePeers.v1")
+        UserDefaults.standard.set(Array(peers), forKey: peersKey)
         NotificationCenter.default.post(name: .init("DuoPairSaved"), object: peer)
+    }
+
+    /// Reinstalling can leave the previous installation’s Keychain item behind
+    /// while replacing its local identity and paired-device list.
+    static func hasCurrentPairing(_ peer: String, defaults: UserDefaults = .standard,
+                                  lookup: (String) throws -> SymmetricKey? = load(peerID:)) throws -> Bool {
+        guard defaults.stringArray(forKey: peersKey)?.contains(peer) == true else { return false }
+        do { return try lookup(peer) != nil }
+        catch StoreError.invalidKey { return false }
     }
 
     static func load(peerID: String) throws -> SymmetricKey? {

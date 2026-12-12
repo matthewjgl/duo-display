@@ -23,6 +23,9 @@ schemes:
     build:
       targets:
         OpenSidecariOS: all
+    test:
+      targets:
+        - OpenSidecariOSUITests
   OpenSidecarMacReceiver:
     build:
       targets:
@@ -182,11 +185,17 @@ targets:
       - Shared/MacConnectionOptions.swift
       - Shared/RemoteKeyboard.swift
       - Shared/DeskKeyboard.swift
+      - Shared/ControlDeck.swift
+      - Shared/ControlDeckWire.swift
+      - Shared/HardwareInput.swift
+      - Mac/MacDockApps.swift
       - Shared/PhoneDisplayArrangement.swift
       - Shared/PhoneArrangementPreview.swift
       - Shared/PhoneUIComponents.swift
       - Shared/PhoneHomeDashboard.swift
       - Shared/PhoneHomeArtwork.swift
+      - Shared/PhoneHomeLayout.swift
+      - Shared/PhoneHomeStudio.swift
       - Shared/DesktopConnectionRoute.swift
       - Shared/MacHomeWidgetState.swift
       - Shared/MacScreenPreview.swift
@@ -194,11 +203,15 @@ targets:
       - iOSWidget/SideExtendWidgetViews.swift
       - iOSWidget/Assets.xcassets
       - Shared/SessionControlPanel.swift
+      - Shared/SessionPanelArrangement.swift
+      - Shared/SessionPanelGrid.swift
       - Shared/TrackpadInput.swift
       - Shared/LocalPointer.swift
       - Shared/PhoneStreamingOptions.swift
       - Shared/PhoneAudioPacket.swift
       - Shared/PhoneClipboardItem.swift
+      - Shared/FileTransfer.swift
+      - Shared/SendToMacOutbox.swift
       - Shared/DisplayViewing.swift
       - Shared/RemoteAccess.swift
       - Shared/RemoteHostCoordinator.swift
@@ -250,6 +263,8 @@ targets:
     dependencies:
       - target: SideExtendWidget
         embed: true
+      - target: SideExtendShare
+        embed: true
     entitlements:
       path: iOS/SideExtend.entitlements
       properties:
@@ -260,6 +275,9 @@ targets:
         NSCameraUsageDescription: SideExtend uses the camera only to scan the pairing QR code shown by SideExtend on your Mac.
         # The session panel's Screenshot opens the share sheet; Save Image needs this.
         NSPhotoLibraryAddUsageDescription: Save screenshots of your Mac to Photos.
+        # Control Deck dictation: speech becomes text on this device and is typed on the Mac.
+        NSMicrophoneUsageDescription: SideExtend uses the microphone only while you dictate text to your Mac.
+        NSSpeechRecognitionUsageDescription: SideExtend turns what you say into text, on this device when possible, and types it on your Mac.
         CFBundleDisplayName: SideExtend
         CFBundleName: SideExtend
         CFBundleIconName: AppIcon
@@ -268,8 +286,6 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.matthewjgl.duodisplay.ios.widget
             CFBundleURLSchemes: [sideextend-widget]
-        # The stream uses no encryption of its own, so the export-compliance
-        # answer is "no"; this skips the per-build question in App Store Connect.
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         # Lets a ProMotion iPhone run Core Animation / display links above
@@ -280,7 +296,7 @@ targets:
         # 27 multitasking); the receiver reports whatever window it gets.
         UIRequiresFullScreen: true
         UIRequiresFullScreenIgnoredStartingWithVersion: "27"
-        NSLocalNetworkUsageDescription: SideExtend advertises itself on the local network so your Mac can connect over WiFi.
+        NSLocalNetworkUsageDescription: SideExtend finds your Mac on Wi-Fi, pairs your devices and connects them to share the screen and controls.
         NSBonjourServices: ["_opensidecar._tcp", "_duopair._tcp", "_duoconnect._tcp", "_duostream._tcp"]
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -295,6 +311,22 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS: ["-weak_framework", "AppIntents", "-weak_framework", "_AppIntents_SwiftUI"]
+  # Simulator UI tests. They launch the app's DEBUG UI preview scenes, which
+  # never connect to a Mac.
+  OpenSidecariOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - iOSUITests
+    dependencies:
+      - target: OpenSidecariOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.matthewjgl.duodisplay.ios.uitests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: OpenSidecariOS
+        TARGETED_DEVICE_FAMILY: "1,2"
   SideExtendWidget:
     type: app-extension
     platform: iOS
@@ -328,3 +360,36 @@ targets:
         # Quick Action's configuration needs App Intents (iOS 16+). Weak
         # linking keeps the extension loading on iOS 15.
         OTHER_LDFLAGS: ["-weak_framework", "AppIntents"]
+  # Send to Mac from the share sheet. It only stages one bounded file in the
+  # app group; the app sends it over the paired session when opened.
+  SideExtendShare:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - iOSShare
+      - Shared/FileTransfer.swift
+      - Shared/SendToMacOutbox.swift
+    info:
+      path: iOSShare/Info.plist
+      properties:
+        CFBundleDisplayName: SideExtend
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsFileWithMaxCount: 1
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+              NSExtensionActivationSupportsMovieWithMaxCount: 1
+    entitlements:
+      path: iOSShare/SideExtendShare.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.matthewjgl.duodisplay]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.matthewjgl.duodisplay.ios.share
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: "YES"

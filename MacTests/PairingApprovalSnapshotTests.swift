@@ -17,8 +17,8 @@ final class PairingApprovalSnapshotTests: XCTestCase {
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
         for approved in [false,true] {
             if approved { coordinator.approve() }
-            let renderer = ImageRenderer(content: Color(nsColor:.windowBackgroundColor)
-                .frame(width:580,height:480).modifier(PairingApprovalPresenter(pairing:coordinator)))
+            let renderer = ImageRenderer(content: PairingApprovalContent(pairing: coordinator)
+                .background(Color(nsColor: .windowBackgroundColor)))
             renderer.scale = 2
             let image = try XCTUnwrap(renderer.nsImage)
             let bitmap = try XCTUnwrap(image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))

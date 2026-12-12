@@ -55,7 +55,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor var onPeerSleeping: (() -> Void)?
     // Fired when the receiver announces the app is quitting: deliberate,
     // so the controller ends the session without arming a reconnect.
-    @MainActor var onPeerClosed: (() -> Void)?
+    // `cableHold`: the user disconnected on the phone and wants the cable
+    // left alone until they choose it again (PROTOCOL.md 6.1).
+    @MainActor var onPeerClosed: ((_ cableHold: Bool) -> Void)?
     // Fired once a TCP connection is live, with whether it runs over a
     // wired path (Thunderbolt Bridge / Ethernet) rather than WiFi — the UI
     // labels the row so the user can see the cable is actually in use.
@@ -253,12 +255,22 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var keyboardAdmission = KeyboardAdmission()
     private var gestureAdmission = TrackpadGestureAdmission()
     private var macActionAdmission = MacActionAdmission()
+    private var systemKeyAdmission = MacSystemKeyAdmission()
+    private var hardwareAdmission = HardwareInputAdmission()
+    /// Runs on `queue` while the phone's keyboard or mouse holds anything.
+    private var hardwareWatchdog: DispatchSourceTimer?
+    private var appLaunchAdmission = MacAppLaunchAdmission()
+    /// Queue-confined. The Dock apps offered on this connection: the launch
+    /// allowlist. Offered once per connection.
+    private var offeredMacApps: Set<String> = []
+    private var macAppsOffered = false
     private var directTypingIntent = PointerTypingIntent()
     private var keyboardTimer: DispatchSourceTimer?
     private var lastKeyboardFocus: KeyboardFocusReport?
     private var inputInjector: InputInjector? {
         didSet {
             oldValue?.releaseAll()
+            inputInjector?.onWindowRefused = { [weak self] in self?.windowControlRefused() }
             viewLock.lock(); followInjector = inputInjector; let mapping = viewMappingLocked; viewLock.unlock()
             if mapping.displayID != 0 { inputInjector?.setView(mapping) }
         }
@@ -322,6 +334,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var remoteClipboardConsent = false  // sender queue
     @MainActor private var clipboardConnection: ObjectIdentifier?
     @MainActor private var clipboardChangeCount: Int?
+    // Send to Mac (Shared/FileTransfer.swift). Sender queue; one transfer,
+    // bound to the connection it started on and reset whenever that ends.
+    private let fileHost = FileTransferHost(destination: {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+    })
     // Cursor sampling must not share ScreenCaptureKit's serial callback queue:
     // a 4K encode submission can otherwise delay the next poll long before the
     // dedicated UDP channel gets a chance to help. Sampling lives here; only
@@ -403,7 +420,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             let current = self.viewMappingSnapshot
             let mapping = current.displayID != 0 ? current : DisplayViewMapping(displayID: self.captureDisplayID)
             guard mapping.displayID != 0 else { return nil }
-            let bounds = CGDisplayBounds(mapping.displayID)
+            let bounds = mapping.bounds(display: CGDisplayBounds)
             guard bounds.width > 0, bounds.height > 0 else { return nil }
             return (bounds, mapping.content)
         })
@@ -433,11 +450,22 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var viewManualTarget: String?
     private var viewSwitchGeneration: UInt64 = 0
     private var viewSwitching = false
-    private var viewSwitchTarget: CGDirectDisplayID = 0
+    private var viewSwitchTarget: ViewSource?
     private var viewSwitchChangedMode = false
-    private var viewSequencer = DisplaySourceSequencer(confirmed: 0)
+    private var viewSequencer = ViewSourceSequencer<ViewSource>(confirmed: .display(0))
     private var viewGate = SourceConfirmationGate()
     private var viewPendingMapping: DisplayViewMapping?
+    /// Single-window viewing: the shown (or pending) window as the phone sees it.
+    private var viewWindow: WindowViewDescriptor?
+    private var viewWindowUnavailable = false
+    private var viewPendingWindow: WindowViewDescriptor?
+    private var viewWindowWatch: DispatchSourceTimer?
+    private var viewWindowStateQueued = false
+    private var windowListSeq = 0
+    private var lastWindowListRequest = -Double.infinity
+    private var lastWindowPreviewRequest = -Double.infinity
+    private var windowListTask: Task<Void, Never>?
+    private var lastWindowRaise = -Double.infinity
     private var viewPendingStarted = 0.0
     private var viewNotice: String?
     private var viewStateSeq = 0
@@ -453,6 +481,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Remote Control: keeps displays awake so capture continues (released in stop()).
     private var remoteAwakeAssertion: IOPMAssertionID = 0
     private let remoteDisplayModes = RemoteDisplayModeLease()
+    /// Remote Control desktop in the phone's shape (`usesPhoneDesktop`).
+    private let phoneDesktop: PhoneDesktopLease
+    @MainActor var onPhoneDesktopChange: ((Bool) -> Void)?
     /// Remote Control: the phone asked to turn the Privacy Screen on/off.
     @MainActor var onPrivacyRequest: ((Bool) -> Void)?
     /// #391 re-attaches this session. If a fresh stream is misbound too,
@@ -574,7 +605,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
          quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
-         identityOffset: UInt32 = 0, awaitingWake: Bool = false, expectedPeerID: String? = nil) {
+         identityOffset: UInt32 = 0, awaitingWake: Bool = false, expectedPeerID: String? = nil,
+         remoteWireMode: RemoteAccess.Mode? = nil, localDesktop: Bool = false) {
         self.transport = transport
         self.currentEndpointName = name
         self.mode = mode
@@ -583,6 +615,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         self.displaySerial = displaySerial
         self.baseIdentityOffset = identityOffset
         self.awaitingWake = awaitingWake
+        self.remoteWireMode = remoteWireMode
+        self.localDesktop = localDesktop
+        self.phoneDesktop = PhoneDesktopLease(system: LivePhoneDesktopSystem(name: "SideExtend — \(name)",
+                                                                             serial: displaySerial))
         super.init()
         applyTransportTuning()
     }
@@ -625,7 +661,6 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             let info = try await waitForHello()
             let main = CGMainDisplayID()
             if mode == .remote {
-                // Existing monitors only: input lands on the shown display.
                 inputInjector = InputInjector(displayID: main)
                 beginRemoteKeepAwake()
             }
@@ -1236,12 +1271,17 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             && desktopPlan(for: old) != desktopPlan(for: new)
         return receiverConstraintsChanged || desktopChanged ||
             (permitsRelativeInput && old.streamingOptions != new.streamingOptions) ||
-            (mode == .remote && matchesRemoteDisplay(old) != matchesRemoteDisplay(new))
+            (mode == .remote && matchesRemoteDisplay(old) != matchesRemoteDisplay(new)) ||
+            usesPhoneDesktop(old) != usesPhoneDesktop(new)
     }
 
     private func matchesRemoteDisplay(_ info: PhoneInfo) -> Bool {
         mode == .remote && requiredPairedPeer != nil && info.session == RemoteAccess.sessionValue
             && info.remoteMatchesDisplay == true
+    }
+
+    private func usesPhoneDesktop(_ info: PhoneInfo) -> Bool {
+        remoteWireMode == .desktop && matchesRemoteDisplay(info) && info.phoneDesktop == true
     }
 
     private func presentationLimit(for info: PhoneInfo, source: PixelSize) -> PixelSize {
@@ -1252,6 +1292,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func startExistingDisplayCapture(receiver info: PhoneInfo, preferred: CGDirectDisplayID) async throws {
+        if mode == .remote {
+            let active = try await startPhoneDesktopCapture(info)
+            await MainActor.run { onPhoneDesktopChange?(active) }
+            if active { return }
+        }
         let content = try await SCShareableContent.current
         let preferredDisplay = mode == .remote
             ? content.displays.first { $0.displayID == preferred }
@@ -1264,7 +1309,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped else { throw CancellationError() }
         let displayID = display.displayID
         if mode == .remote {
-            if matchesRemoteDisplay(info) {
+            if matchesRemoteDisplay(info) && !usesPhoneDesktop(info) {
                 if remoteDisplayModes.match(displayID, panel: info.facts.pixels) {
                     Log.info("Remote Control: matched display \(displayID) to \(CGDisplayBounds(displayID).size)")
                     display = (try? await SCShareableContent.current.displays.first { $0.displayID == displayID }) ?? display
@@ -1292,6 +1337,25 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             let restored = (try? await SCShareableContent.current.displays.first { $0.displayID == displayID }) ?? display
             try await capture(restored)
         }
+    }
+
+    /// The whole desktop in the phone's shape. False: capture the Mac's own display.
+    private func startPhoneDesktopCapture(_ info: PhoneInfo) async throws -> Bool {
+        guard usesPhoneDesktop(info) else {
+            await phoneDesktop.end()
+            return false
+        }
+        remoteDisplayModes.restoreAll()
+        guard let desktop = await phoneDesktop.prepare(panel: info.facts.pixels) else { return false }
+        do {
+            let display = try await findSCDisplay(id: desktop.display, expectedSize: desktop.canvas.cgSize)
+            try await startCapture(display: display, sourcePixelsWide: desktop.canvas.pixelsWide,
+                                   sourcePixelsHigh: desktop.canvas.pixelsHigh, receiver: info)
+        } catch where !(error is CancellationError) {
+            await phoneDesktop.end(failing: "capture did not start: \(error)")
+            return false
+        }
+        return true
     }
 
     /// Apply a rotated mode when needed and restart the capture/encoder pieces.
@@ -1598,7 +1662,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = pixelsWide
         config.height = pixelsHigh
-        if mode == .remote { config.preservesAspectRatio = true }
+        if mode == .remote {
+            config.preservesAspectRatio = true
+            RemoteCapture.excludeChildWindows(config)
+        }
         // Ask for 120 even though the virtual display is 60Hz: requesting
         // exactly 1/60 makes SCK's rate limiter skip frames that arrive a
         // hair early (beat frequency) — measured ~51fps instead of 60.
@@ -1724,6 +1791,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         cursorImageTimer = nil
         stream?.stopCapture { _ in }
         stream = nil
+        let phoneDesktop = phoneDesktop
+        if Thread.isMainThread { MainActor.assumeIsolated { phoneDesktop.finish() } }
+        else { Task { @MainActor in phoneDesktop.finish() } }
         // Say goodbye first: a receiver that sees its USB link die with no word
         // reads it as an unplug and starts "Switching to Wi-Fi"; this tells it
         // the end is deliberate (PROTOCOL.md 6.8). Best effort, then close.
@@ -1744,11 +1814,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // UDP callbacks run there); tearing it down from the main actor races
         // them.
         queue.async { [weak self] in
+            self?.windowListTask?.cancel()
             self?.stopArrangementReports()
             self?.stopKeyboardReports()
             self?.inputInjector?.releaseAll()
             self?.closeCursorChannel()
             self?.stopUpgradeProbing()
+            self?.fileHost.reset()
             self?.captureRecoveryWork?.cancel()
             self?.captureRecoveryWork = nil
             // Scheduled from hello handling, which runs on `queue` too.
@@ -1867,6 +1939,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// redial loop: a drop there is never intent.
     private func linkDied(_ detail: String) {
         inputInjector?.releaseAll()
+        fileHost.reset()
         if currentPathDirectLink, case .tcp = transport {
             reportGone("cable link lost (\(detail)) — unplugging means disconnect, ending session")
         } else {
@@ -2094,6 +2167,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Bookkeeping shared by both transports once a connection is live.
     private func becomeReady(_ conn: NWConnection) {
         Log.info("connection ready to \(endpointName)")
+        fileHost.reset()
         trackpadLastMoveAt = nil
         trackpadArrivalMax = 0; trackpadHandlerMax = 0
         trackpadMovesReceived = 0;trackpadMovesStale = 0
@@ -2121,6 +2195,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         stopArrangementReports()
         stopKeyboardReports()
         helloSeenOnConnection = false
+        offeredMacApps = []; macAppsOffered = false
         connectionReady = false
         queue.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, !self.stopped, self.connection === conn,
@@ -2376,7 +2451,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     var requiredPairedPeer: (peerID: String, identity: String)?
     /// Remote Control: nonce of the attempt this sender serves; keys the TLS session.
     var remoteSessionNonce: Data?
-    var remoteWireMode: RemoteAccess.Mode?
+    private let remoteWireMode: RemoteAccess.Mode?
+    private let localDesktop: Bool
     var pairedWiFiEndpoint: NWEndpoint?
     var pairedWiFiFallbackEndpoint: NWEndpoint?
     func configurePairedPeer(peerID: String, identity: String, endpoint: NWEndpoint) {
@@ -2559,7 +2635,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                             if !self.goneReported, !self.stopped {
                                 self.goneReported = true
                                 Log.info("SideExtend did not open on the Android device — ending session")
-                                Task { @MainActor in self.onPeerClosed?() }
+                                Task { @MainActor in self.onPeerClosed?(false) }
                             }
                         }
                     case Usbmux.Failure.refused:
@@ -2612,6 +2688,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let generation = dialGeneration
         connection?.cancel()
         connection = nil
+        windowListTask?.cancel()
         closeCursorChannel()   // rebuilt from the next hello
         pendingSends = 0
         // Outstanding encoder jobs survive redial and retire normally.
@@ -2646,6 +2723,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.inputLatencies.removeAll(keepingCapacity:true)
                 self.sendJSONFrame("{\"type\":\"ping\",\"drops\":\(self.dropsTotal),\"encDrops\":\(self.dropsEncTotal),\"netDrops\":\(self.dropsNetTotal),\"pending\":\(self.pendingSends),\"inp50\":\(inp50),\"inp95\":\(inp95),\"inpMax\":\(sorted.last?.rounded() ?? 0),\"inpSamples\":\(sorted.count),\"capFps\":\(capFps)}")
                 self.pollPhoneClipboard()
+                self.fileHost.expireIfIdle().replies.forEach(self.sendJSONObject)
             }
             self.schedulePing()
         }
@@ -2765,7 +2843,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             return
         }
-        let bounds = CGDisplayBounds(displayID)
+        let bounds = mapping.bounds(display: CGDisplayBounds)
         guard bounds.width > 0, bounds.height > 0 else { return }
         if bounds.contains(loc) {
             let video = mapping.videoNormalized(CGPoint(x: (loc.x - bounds.minX) / bounds.width,
@@ -2936,7 +3014,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let cursor else { return }
         let mapping = viewMappingSnapshot
         let shownID = mapping.displayID != 0 ? mapping.displayID : captureDisplayID
-        let displaySize = CGDisplayBounds(shownID).size   // points, current mode
+        let displaySize = (mapping.displayID != 0 ? mapping.bounds(display: CGDisplayBounds) : CGDisplayBounds(shownID)).size   // points, current mode
         guard displaySize.width > 0, displaySize.height > 0 else { return }
         // Normalized to the video frame: a viewed display is scaled into it.
         let spriteScale = CGSize(width: mapping.displayID != 0 ? mapping.content.width : 1,
@@ -3181,6 +3259,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         case PointerWire.sync: beginPointerFeedback(obj)
         case DisplayViewWire.request:
             if let request = DisplayViewRequest(obj) { handleDisplayViewRequest(request) }
+        case WindowViewWire.listRequest:
+            sendWindowList(includePreviews: obj[WindowViewWire.includePreviews] as? Bool == true)
         case WireMessage.macAction:
             // Allowlisted system actions on the authorized input path only,
             // at most one per second (PROTOCOL.md 6.11).
@@ -3188,10 +3268,34 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                                         now: ProcessInfo.processInfo.systemUptime) else { return }
             Log.info("mac action \(action.rawValue) requested by the receiver")
             performMacAction(action)
+        case MacSystemKey.type:
+            // Media and brightness keys, where keyboard input is authorized (PROTOCOL.md 6.12).
+            guard let key = systemKeyAdmission.admit(obj, authorized: permitsKeyboardInput,
+                                                     now: ProcessInfo.processInfo.systemUptime) else { return }
+            if inputInjector?.postSystemKey(key) != true { Log.info("system key not posted: input permission missing") }
+        case HardwareInputEvent.keyType, HardwareInputEvent.mouseType:
+            // The phone's own keyboard and mouse, where keyboard input is authorized (PROTOCOL.md 6.14).
+            guard let event = hardwareAdmission.admit(obj, authorized: permitsKeyboardInput,
+                                                      secureInput: InputInjector.secureEventInputEnabled,
+                                                      now: ProcessInfo.processInfo.systemUptime) else { return }
+            if inputInjector?.handleHardware(event) == true { armHardwareWatchdog() }
+        case MacAppWire.launch:
+            // Only an app offered on this connection, at most one per second (PROTOCOL.md 6.13).
+            guard let id = appLaunchAdmission.admit(obj, offered: offeredMacApps, authorized: permitsAppShortcuts,
+                                                    now: ProcessInfo.processInfo.systemUptime) else { return }
+            Log.info("launching Dock app requested by the receiver")
+            Task { @MainActor in
+                guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+                NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                    if let error { Log.info("Dock app did not open: \(error.localizedDescription)") }
+                }
+            }
         case "privacyScreen":
             // Authenticated Remote Control sessions only; the Mac applies it.
             guard mode == .remote, permitsRelativeInput, let on = obj["on"] as? Bool else { return }
             Task { @MainActor in self.onPrivacyRequest?(on) }
+        case FileTransferWire.offer, FileTransferWire.chunk, FileTransferWire.end, FileTransferWire.cancel:
+            handleFileTransfer(obj)
         case "phoneClipboardConsent":
             guard permitsRelativeInput, phoneOptions != nil else { return }
             remoteClipboardConsent = obj["enabled"] as? Bool == true
@@ -3338,8 +3442,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         case WireMessage.closing:
             // The app on the device is quitting for real — end the session
             // without the silence grace and without waiting for a wake.
-            Log.info("receiver app closed — ending session")
-            Task { @MainActor in self.onPeerClosed?() }
+            let cableHold = obj["cableHold"] as? Bool == true
+            Log.info(cableHold ? "receiver disconnected by the user — ending session, cable held"
+                               : "receiver app closed — ending session")
+            Task { @MainActor in self.onPeerClosed?(cableHold) }
         default:
             // Unknown types are a normal consequence of the additive wire
             // protocol: a newer peer can send messages this build predates.
@@ -3466,7 +3572,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         congestionUntil = 0
         let isRemote = remoteWireMode != nil
-        remoteBitrate = RemoteBitrateRecovery(needsReceiverFeedback: isRemote)
+        remoteBitrate = RemoteBitrateRecovery(needsReceiverFeedback: isRemote, localDesktop: localDesktop)
         let initialBitrate = remoteBitrate.target(baseBitrate)
         VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate,
                              value: initialBitrate as CFNumber)
@@ -3506,7 +3612,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // A display-view switch is in flight: drop frames still coming from
         // the previous source so neither the phone nor a replay shows them.
-        guard viewSwitchFrameAccepted(sampleBuffer) else { return }
+        guard viewSwitchFrameAccepted(sampleBuffer, buffer: CGSize(width: CVPixelBufferGetWidth(pixelBuffer),
+                                                                   height: CVPixelBufferGetHeight(pixelBuffer))) else { return }
 
         if capturingAnotherDisplay(sampleBuffer) {
             reattachCaptureToOwnDisplay()
@@ -3960,8 +4067,23 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self.keyboardFocus.cancelPhoneIntent()
         }
     }
+    /// Sender queue. Releases what the phone's keyboard and mouse stopped
+    /// refreshing, and keys under Secure Event Input; stops once nothing is held.
+    private func armHardwareWatchdog() {
+        guard hardwareWatchdog == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.inputInjector?.expireHardwareInput() != true else { return }
+            self.hardwareWatchdog?.cancel(); self.hardwareWatchdog = nil
+        }
+        hardwareWatchdog = timer
+        timer.resume()
+    }
     private func stopKeyboardReports() {
         gestureAdmission = TrackpadGestureAdmission();macActionAdmission = MacActionAdmission();directTypingIntent.cancel()
+        systemKeyAdmission = MacSystemKeyAdmission(); appLaunchAdmission = MacAppLaunchAdmission()
+        hardwareAdmission = HardwareInputAdmission()
         keyboardTimer?.cancel(); keyboardTimer = nil; lastKeyboardFocus = nil
         keyboardSession.invalidate(); keyboardSampleInFlight = false
         keyboardQueue.async { [weak self] in
@@ -3990,7 +4112,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
               let conn = connection, let session = keyboardSession.current() else { return }
         // The CONFIRMED shown display (switched monitor, Remote mode) and its picture rect.
         let mapping = viewMappingSnapshot
-        let focusDisplayBounds = mapping.displayID != 0 ? CGDisplayBounds(mapping.displayID)
+        let focusDisplayBounds = mapping.displayID != 0 ? mapping.bounds(display: CGDisplayBounds)
                                                         : virtualDisplay.map { CGDisplayBounds($0.displayID) }
         keyboardSampleInFlight = true
         keyboardQueue.async { [weak self,weak conn] in
@@ -4124,10 +4246,41 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     private func sendWelcome() {
         let remote = remoteWireMode.map { ",\"session\":\"\($0.rawValue)\",\"privacyScreen\":\($0 == .desktop)" } ?? ""
-        sendJSONFrame("{\"type\":\"\(WireMessage.welcome)\",\"pv\":\(WireProtocol.version),\"min\":\(WireProtocol.minSupportedPeer),\"trackpad\":\(permitsRelativeInput),\"keyboard\":\(permitsKeyboardInput),\"keyboardKeys\":\(permitsKeyboardInput),\"displayArrangement\":\(permitsArrangementInput),\"shortcutGestures\":\(permitsRelativeInput && (lastHello?.protocolVersion ?? 1) >= WireProtocol.gestureWireVersion),\"\(PointerWire.capability)\":\(permitsPointerFeedback),\"displayViews\":\(permitsDisplayViews)\(MacAction.welcomeField(authorized: permitsRelativeInput && remoteWireMode != .trackpad))\(remote)}")
+        sendJSONFrame("{\"type\":\"\(WireMessage.welcome)\",\"pv\":\(WireProtocol.version),\"min\":\(WireProtocol.minSupportedPeer),\"trackpad\":\(permitsRelativeInput),\"keyboard\":\(permitsKeyboardInput),\"keyboardKeys\":\(permitsKeyboardInput),\"displayArrangement\":\(permitsArrangementInput),\"shortcutGestures\":\(permitsRelativeInput && (lastHello?.protocolVersion ?? 1) >= WireProtocol.gestureWireVersion),\"\(PointerWire.capability)\":\(permitsPointerFeedback),\"displayViews\":\(permitsDisplayViews),\"\(WindowViewWire.capability)\":\(permitsWindowViews),\"\(FileTransferWire.capability)\":\(permitsFileTransfer)\(MacAction.welcomeField(authorized: permitsRelativeInput && remoteWireMode != .trackpad))\(MacSystemKey.welcomeField(authorized: permitsKeyboardInput))\(HardwareInputEvent.welcomeField(authorized: permitsKeyboardInput))\(remote)}")
         if permitsDisplayViews { refreshDisplayList() }
+        offerMacApps()
         startKeyboardReports()
         if permitsRelativeInput, phoneOptions != nil { sendClipboardCapability() }
+    }
+
+    /// Dock app shortcuts ride the connection relative input is authorized on,
+    /// never a trackpad-only session.
+    private var permitsAppShortcuts: Bool { permitsRelativeInput && remoteWireMode != .trackpad }
+
+    /// Offer the pinned Dock apps once per connection: the list, then one
+    /// icon per frame. The list is this connection's launch allowlist.
+    private func offerMacApps() {
+        guard permitsAppShortcuts, !macAppsOffered, connectionReady, let conn = connection else { return }
+        macAppsOffered = true
+        DispatchQueue.global(qos: .utility).async { [weak self, weak conn] in
+            let apps = MacDockApps.current()
+            let icons = apps.map { (id: $0.app.id, png: MacDockApps.iconPNG(for: $0.url)) }
+            self?.queue.async {
+                guard let self, let conn, self.connection === conn, self.connectionReady else { return }
+                self.offeredMacApps = Set(apps.map(\.app.id))
+                self.sendJSONObject(MacAppWire.listMessage(apps.map(\.app)))
+                for icon in icons {
+                    if let png = icon.png, let message = MacAppWire.iconMessage(id: icon.id, png: png) { self.sendJSONObject(message) }
+                }
+            }
+        }
+    }
+
+    /// Control frames stay under the 32768-byte demux limit (PROTOCOL.md section 4).
+    private func sendJSONObject(_ object: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes]),
+              data.count < 32_768, let json = String(data: data, encoding: .utf8) else { return }
+        sendJSONFrame(json)
     }
 
     /// Mission Control opens the system's own Mission Control app, which needs
@@ -4200,6 +4353,25 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                   path != .connecting else { return }
             self.sendJSONFrame("{\"type\":\"remotePath\",\"path\":\"\(path.rawValue)\"}")
         }
+    }
+
+    /// Send to Mac rides only an authenticated desktop session (paired TLS,
+    /// including Away from Home, or the OS-trusted USB link) with the setting on.
+    private var permitsFileTransfer: Bool {
+        connectionReady && helloSeenOnConnection && permitsRelativeInput && remoteWireMode != .trackpad
+            && FileTransferWire.macAllows()
+    }
+
+    private func handleFileTransfer(_ obj: [String: Any]) {
+        let chunk = remoteWireMode == nil ? FileTransferWire.localChunkBytes : FileTransferWire.remoteChunkBytes
+        let outcome = fileHost.handle(obj, allowed: permitsFileTransfer, chunkBytes: chunk)
+        outcome.replies.forEach(sendJSONObject)
+        guard let saved = outcome.saved else { return }
+        let bytes = (try? saved.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        Log.info("saved a file sent from the phone to Downloads (\(bytes) bytes)")
+        // Bounces the Downloads stack in the Dock, as a finished browser download does.
+        DistributedNotificationCenter.default().post(name: Notification.Name("com.apple.DownloadFileFinished"),
+                                                     object: saved.resolvingSymlinksInPath().path)
     }
 
     private var canSharePhoneClipboard: Bool {
@@ -4413,6 +4585,10 @@ extension MacSender {
             && (lastHello?.protocolVersion ?? 1) >= WireProtocol.displayViewWireVersion
     }
 
+    /// Single windows: Remote Control's desktop session only (not Trackpad,
+    /// not the second display), with the same input authorization.
+    fileprivate var permitsWindowViews: Bool { permitsDisplayViews && mode == .remote }
+
     fileprivate var viewMappingSnapshot: DisplayViewMapping {
         viewLock.lock(); defer { viewLock.unlock() }
         return viewMappingLocked
@@ -4430,10 +4606,13 @@ extension MacSender {
             guard let self, !self.stopped else { return }
             let previous = self.viewMappingSnapshot
             self.viewSwitchGeneration &+= 1          // an in-flight switch targeted the old stream
-            self.viewSwitching = false; self.viewSwitchTarget = 0
+            self.viewSwitching = false; self.viewSwitchTarget = nil
             self.viewSwitchChangedMode = false
-            self.viewGate.disarm(); self.viewPendingMapping = nil
-            self.viewSequencer.reset(confirmed: displayID)
+            self.viewGate.disarm(); self.viewPendingMapping = nil; self.viewPendingWindow = nil
+            self.viewSequencer.reset(confirmed: .display(displayID))
+            self.viewWindow = nil
+            self.viewWindowUnavailable = false
+            self.stopWindowWatch()
             self.pointerCentering.cancel()
             self.viewVideoSize = videoSize
             self.streamReferenceDisplayID = displayID
@@ -4538,27 +4717,34 @@ extension MacSender {
     /// gone, and recompute the letterbox if its size or rotation changed.
     fileprivate func validateViewedDisplay() {
         let mapping = viewMappingSnapshot
+        // A shown window is checked by its own watch (startWindowWatch).
+        guard mapping.window == nil else { return }
         guard mapping.displayID != 0, mapping.displayID != homeDisplayID || mode == .remote else { return }
         if !viewTokens.values.contains(mapping.displayID) {
             Log.info("display view: viewed display \(mapping.displayID) removed — returning to \(mode == .remote ? "the main display" : "the extended display")")
             pointerCentering.cancel()            // a fallback is not a pick
-            switchView(to: homeDisplayID, notice: mode == .remote ? "That display was disconnected. Showing the main display."
+            switchView(to: .display(homeDisplayID), notice: mode == .remote ? "That display was disconnected. Showing the main display."
                                                          : "That display was disconnected. Showing this \(lastHello?.kind ?? "device") again.")
         } else if CGDisplayBounds(mapping.displayID).size != viewedSize {
             Log.info("display view: viewed display \(mapping.displayID) changed size — refitting")
-            switchView(to: mapping.displayID, force: true)
+            switchView(to: .display(mapping.displayID), force: true)
         }
     }
 
     fileprivate func reapplyDesiredView() {
         guard permitsDisplayViews else { return }
         if viewFollow { startFollowTimer(); return }
+        if let target = viewManualTarget, let window = WindowViewWire.windowID(target) {
+            if permitsWindowViews { switchView(to: .window(window)) }
+            return
+        }
         guard let target = viewManualTarget, target != DisplayViewWire.ownToken,
               let id = viewTokens[target], id != viewMappingSnapshot.displayID else { return }
-        switchView(to: id)
+        switchView(to: .display(id))
     }
 
     fileprivate func currentViewToken() -> String {
+        if let window = viewMappingSnapshot.window { return WindowViewWire.token(window.id) }
         let id = viewMappingSnapshot.displayID
         if id == viewOwnID { return DisplayViewWire.ownToken }
         return viewTokens.first(where: { $0.value == id })?.key ?? DisplayViewWire.ownToken
@@ -4571,7 +4757,9 @@ extension MacSender {
         viewStateSeq += 1
         let state = DisplayViewState(displays: viewDisplays, viewing: currentViewToken(), follow: viewFollow,
                                      switching: viewSwitching, notice: viewNotice, seq: viewStateSeq,
-                                     content: viewMappingSnapshot.content)
+                                     content: viewMappingSnapshot.content,
+                                     window: viewWindow,
+                                     windowUnavailable: viewWindow != nil ? viewWindowUnavailable : nil)
         viewNotice = nil
         guard let data = try? JSONEncoder().encode(state),
               var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -4585,29 +4773,34 @@ extension MacSender {
 
     fileprivate func handleDisplayViewRequest(_ request: DisplayViewRequest) {
         guard permitsDisplayViews else { return }
-        if let target = request.target {
+        if let target = request.target, let window = WindowViewWire.windowID(target) {
+            handleWindowViewRequest(window, token: target, restore: request.restore)
+        } else if let target = request.target {
             // A manual pick always turns Follow Mouse off.
             viewFollow = false; stopFollowTimer()
             viewManualTarget = target
             let resolved = viewTokens[target]
             let showing = resolved != nil && resolved == viewMappingSnapshot.displayID && !viewSwitching
+                && viewMappingSnapshot.window == nil
             let centering = pointerCentering.request(resolved: resolved, restore: request.restore, showing: showing,
                                                      now: ProcessInfo.processInfo.systemUptime)
             guard let id = resolved else {
                 if !request.restore { viewNotice = "That display is no longer connected." }
                 sendDisplayViewState(); return
             }
-            guard id != viewMappingSnapshot.displayID || viewSwitching else {
+            guard id != viewMappingSnapshot.displayID || viewSwitching || viewMappingSnapshot.window != nil else {
                 sendDisplayViewState()
                 if case .centerNow(let shown) = centering { centerPointer(on: shown) }
                 return
             }
-            switchView(to: id)
+            switchView(to: .display(id))
         } else if let follow = request.follow {
             pointerCentering.cancel()
             viewFollow = follow
             if follow { viewManualTarget = nil; startFollowTimer() }
             else { stopFollowTimer(); viewManualTarget = currentViewToken() }   // keep the current view
+            // Following the pointer shows whole displays: leave a shown window.
+            if follow, viewMappingSnapshot.window != nil { switchView(to: .display(viewMappingSnapshot.displayID)); return }
             sendDisplayViewState()
         }
     }
@@ -4619,24 +4812,31 @@ extension MacSender {
 
     /// Request a source. Serialized by `viewSequencer`: one filter change in
     /// flight, later requests coalesce to the newest target.
-    fileprivate func switchView(to id: CGDirectDisplayID, notice: String? = nil, force: Bool = false) {
+    fileprivate func switchView(to source: ViewSource, notice: String? = nil, force: Bool = false) {
         guard !stopped, stream != nil, captureDisplayID != 0, viewVideoSize != .zero else { return }
         if let notice { viewNotice = notice }
-        guard let target = viewSequencer.request(id, force: force) else { sendDisplayViewState(); return }
+        guard let target = viewSequencer.request(source, force: force) else { sendDisplayViewState(); return }
         applyViewSource(target)
     }
 
     /// Apply one filter change. Input mapping is NOT changed here: it moves only
     /// when a frame verified to come from `target` arrives (confirmViewSource).
-    private func applyViewSource(_ id: CGDirectDisplayID) {
+    private func applyViewSource(_ source: ViewSource) {
         guard let stream else { return }
         viewSwitchGeneration &+= 1
         let generation = viewSwitchGeneration
-        viewSwitching = true; viewSwitchTarget = id
+        viewSwitching = true; viewSwitchTarget = source
         sendDisplayViewState()
+        switch source {
+        case .display(let id): applyDisplaySource(id, stream: stream, generation: generation)
+        case .window(let id): applyWindowSource(id, stream: stream, generation: generation)
+        }
+    }
+
+    private func applyDisplaySource(_ id: CGDirectDisplayID, stream: SCStream, generation: UInt64) {
         // An automatic Follow Mouse crossing must never rearrange windows.
         if !viewSequencer.reverting, viewManualTarget.flatMap({ viewTokens[$0] }) == id,
-           id != viewMappingSnapshot.displayID, let info = lastHello, matchesRemoteDisplay(info) {
+           id != viewMappingSnapshot.displayID, let info = lastHello, matchesRemoteDisplay(info), !usesPhoneDesktop(info) {
             viewSwitchChangedMode = remoteDisplayModes.match(id, panel: info.facts.pixels)
         } else {
             viewSwitchChangedMode = false
@@ -4655,57 +4855,111 @@ extension MacSender {
             }
             let bounds = CGDisplayBounds(id)
             guard let display, !bounds.isEmpty else {
-                self.queue.async { self.viewSourceFinished(generation, id: id, success: false, reason: "display unavailable") }
+                self.queue.async { self.viewSourceFinished(generation, source: .display(id), success: false, reason: "display unavailable") }
                 return
             }
             let content = usesFullCanvas
                 ? DisplayViewMapping.unit : DisplayViewMapping.aspectFit(display: bounds.size, video: videoSize)
             let pending = DisplayViewMapping(displayID: id, content: content, own: own, videoPixelsWide: Int(videoSize.width))
-            let armed: Bool = await withCheckedContinuation { continuation in
-                self.queue.async {
-                    guard generation == self.viewSwitchGeneration, self.stream === stream, !self.stopped else {
-                        continuation.resume(returning: false); return
-                    }
-                    self.viewGate.arm(bounds)
-                    self.viewPendingMapping = pending
-                    self.viewPendingStarted = started
-                    self.lastPixelBuffer = nil          // never replay the previous source
-                    continuation.resume(returning: true)
-                }
-            }
-            guard armed else { return }
+            guard await self.armViewSource(pending, window: nil, expected: bounds, sizeOnly: false,
+                                           stream: stream, generation: generation, started: started) else { return }
             do {
                 let filter = try await self.captureFilter(display)
                 try await stream.updateContentFilter(filter)
             } catch {
-                self.queue.async { self.viewSourceFinished(generation, id: id, success: false, reason: "\(error)") }
+                self.queue.async { self.viewSourceFinished(generation, source: .display(id), success: false, reason: "\(error)") }
                 return
             }
-            // Confirmation must come from a verified frame within the deadline.
-            self.queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self, generation == self.viewSwitchGeneration, self.viewGate.armed else { return }
-                self.viewSourceFinished(generation, id: id, success: false, reason: "no verified frame within 1.5s")
+            self.armViewSourceDeadline(generation, source: .display(id))
+        }
+    }
+
+    /// One window through SCK's desktop-independent window filter, in the
+    /// same stream and encoder. Its picture, frame and app are verified by
+    /// the first matching frame before input is routed to it.
+    private func applyWindowSource(_ id: CGWindowID, stream: SCStream, generation: UInt64) {
+        viewSwitchChangedMode = false
+        let videoSize = viewVideoSize
+        let started = ProcessInfo.processInfo.systemUptime
+        Task { [weak self] in
+            guard let self else { return }
+            let policy = await RemoteCapture.policy()
+            let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            guard let window = content?.windows.first(where: { $0.windowID == id }), window.isOnScreen,
+                  let app = window.owningApplication, policy.admits(windowID: id, pid: app.processID),
+                  !window.frame.isEmpty, PhoneArrangementGeometry.valid(window.frame) else {
+                self.queue.async { self.viewSourceFinished(generation, source: .window(id), success: false, reason: "window unavailable") }
+                return
+            }
+            let center = CGPoint(x: window.frame.midX, y: window.frame.midY)
+            let displayID = content?.displays.first(where: { $0.frame.contains(center) })?.displayID ?? CGMainDisplayID()
+            let pending = DisplayViewMapping(displayID: displayID,
+                                             content: DisplayViewMapping.aspectFit(display: window.frame.size, video: videoSize),
+                                             own: false, videoPixelsWide: Int(videoSize.width),
+                                             window: WindowViewTarget(id: id, pid: app.processID, frame: window.frame))
+            let descriptor = Self.windowDescriptor(window)
+            guard await self.armViewSource(pending, window: descriptor, expected: window.frame, sizeOnly: true,
+                                           stream: stream, generation: generation, started: started) else { return }
+            do {
+                try await stream.updateContentFilter(SCContentFilter(desktopIndependentWindow: window))
+            } catch {
+                self.queue.async { self.viewSourceFinished(generation, source: .window(id), success: false, reason: "\(error)") }
+                return
+            }
+            self.armViewSourceDeadline(generation, source: .window(id))
+        }
+    }
+
+    /// Arm the stale-frame gate for a pending source; false when superseded.
+    private func armViewSource(_ pending: DisplayViewMapping, window: WindowViewDescriptor?, expected: CGRect, sizeOnly: Bool,
+                               stream: SCStream, generation: UInt64, started: Double) async -> Bool {
+        await withCheckedContinuation { continuation in
+            self.queue.async {
+                guard generation == self.viewSwitchGeneration, self.stream === stream, !self.stopped else {
+                    continuation.resume(returning: false); return
+                }
+                self.viewGate.arm(expected, sizeOnly: sizeOnly)
+                self.viewPendingMapping = pending
+                self.viewPendingWindow = window
+                self.viewPendingStarted = started
+                self.lastPixelBuffer = nil          // never replay the previous source
+                continuation.resume(returning: true)
             }
         }
     }
 
-    /// On `queue`: the change for `id` succeeded (verified frame) or failed.
-    private func viewSourceFinished(_ generation: UInt64, id: CGDirectDisplayID, success: Bool, reason: String) {
+    /// Confirmation must come from a verified frame within the deadline.
+    private func armViewSourceDeadline(_ generation: UInt64, source: ViewSource) {
+        queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, generation == self.viewSwitchGeneration, self.viewGate.armed else { return }
+            self.viewSourceFinished(generation, source: source, success: false, reason: "no verified frame within 1.5s")
+        }
+    }
+
+    /// On `queue`: the change to `source` succeeded (verified frame) or failed.
+    private func viewSourceFinished(_ generation: UInt64, source: ViewSource, success: Bool, reason: String) {
         guard generation == viewSwitchGeneration else { return }
-        viewGate.disarm(); viewPendingMapping = nil
+        viewGate.disarm(); viewPendingMapping = nil; viewPendingWindow = nil
         let wasRevert = viewSequencer.reverting
         let modeChanged = viewSwitchChangedMode
         viewSwitchChangedMode = false
-        viewSwitching = false; viewSwitchTarget = 0
+        viewSwitching = false; viewSwitchTarget = nil
         if success {
-            Log.info("display view: confirmed display \(id) (\(reason))")
+            Log.info("display view: confirmed \(source) (\(reason))")
         } else {
-            if modeChanged { remoteDisplayModes.restore(id) }
-            Log.info("display view: switch to display \(id) failed (\(reason)) — keeping the last verified view")
-            pointerCentering.failed(id)
-            if !wasRevert { viewNotice = "Couldn't show that display. The previous view is kept." }
+            Log.info("display view: switch to \(source) failed (\(reason)) — keeping the last verified view")
+            switch source {
+            case .display(let id):
+                if modeChanged { remoteDisplayModes.restore(id) }
+                pointerCentering.failed(id)
+                if !wasRevert { viewNotice = "Couldn't show that display. The previous view is kept." }
+            case .window:
+                if !wasRevert { viewNotice = "Couldn't show that window. It may have closed or moved to another Space." }
+                // Never retry a window that could not be shown after a capture restart.
+                if viewManualTarget.flatMap(WindowViewWire.windowID) != nil { viewManualTarget = currentViewToken() }
+            }
         }
-        let next = viewSequencer.finish(id, success: success)
+        let next = viewSequencer.finish(source, success: success)
         sendDisplayViewState()
         if let next { applyViewSource(next) }
     }
@@ -4717,7 +4971,15 @@ extension MacSender {
         captureDisplayID = mapping.displayID
         captureSourceCheck = CaptureSourceCheck()
         viewedSize = CGDisplayBounds(mapping.displayID).size
+        viewWindow = mapping.window != nil ? viewPendingWindow : nil
+        viewWindowUnavailable = false
         setViewMapping(mapping)
+        if let window = mapping.window {
+            startWindowWatch()
+            raiseWindow(window, force: true)
+        } else {
+            stopWindowWatch()
+        }
         needsKeyframe = true
         lastKeyboardFocus = nil          // re-send focus geometry for the newly shown display
         cursorQueue.async { self.lastCursorSent = (-1, -1, false) }
@@ -4729,12 +4991,12 @@ extension MacSender {
             remoteDisplayModes.restore(previousDisplay)
         }
         let elapsed = (ProcessInfo.processInfo.systemUptime - viewPendingStarted) * 1000
-        viewSourceFinished(viewSwitchGeneration, id: mapping.displayID, success: true,
+        viewSourceFinished(viewSwitchGeneration, source: mapping.window.map { .window($0.id) } ?? .display(mapping.displayID), success: true,
                            reason: String(format: "content=%.3f,%.3f %.3fx%.3f in %.0fms", mapping.content.minX,
                                           mapping.content.minY, mapping.content.width, mapping.content.height, elapsed))
         // The filter can show the new monitor right away. Once confirmed, use
         // its native aspect for the encoder instead of encoding letterboxing.
-        if !viewSwitching, !viewFollow, let info = lastHello, matchesRemoteDisplay(info),
+        if !viewSwitching, !viewFollow, mapping.window == nil, let info = lastHello, matchesRemoteDisplay(info),
            mapping.displayID != streamReferenceDisplayID, !viewVideoMatches(mapping.displayID) {
             scheduleReconfigure()
         }
@@ -4759,28 +5021,238 @@ extension MacSender {
 
     /// On `queue`, for every frame: pass outside a change; during one, drop
     /// everything until a frame verified to be from the target arrives.
-    fileprivate func viewSwitchFrameAccepted(_ sampleBuffer: CMSampleBuffer) -> Bool {
-        guard viewGate.armed else { return true }
-        var rect: CGRect?
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
-            as? [[SCStreamFrameInfo: Any]], let info = attachments.first,
-           let dictionary = info[.screenRect] as? NSDictionary {
-            rect = CGRect(dictionaryRepresentation: dictionary)
+    /// A shown window also re-maps input here whenever it moves or resizes,
+    /// from the same frame the phone is about to show.
+    fileprivate func viewSwitchFrameAccepted(_ sampleBuffer: CMSampleBuffer, buffer: CGSize) -> Bool {
+        guard !viewWindowUnavailable || viewGate.armed else { return false }
+        let tracking = !viewGate.armed && viewMappingSnapshot.window != nil
+        guard viewGate.armed || tracking else { return true }
+        let info = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+            as? [[SCStreamFrameInfo: Any]])?.first
+        let rect = (info?[.screenRect] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
+        func windowGeometry() -> (frame: CGRect, content: CGRect)? {
+            guard let rect, let contentRect = (info?[.contentRect] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
+                  let scale = info?[.scaleFactor] as? CGFloat ?? (info?[.scaleFactor] as? NSNumber).map({ CGFloat($0.doubleValue) }),
+                  let content = WindowFrameGeometry.content(contentRect: contentRect, scaleFactor: scale, buffer: buffer) else { return nil }
+            return (rect, content)
+        }
+        if tracking {
+            var mapping = viewMappingSnapshot
+            guard let window = mapping.window, let geometry = windowGeometry() else { return true }
+            let contentChanged = WindowFrameGeometry.changed(geometry.content, mapping.content, tolerance: 0.0005)
+            guard contentChanged || WindowFrameGeometry.changed(geometry.frame, window.frame, tolerance: 0.25) else { return true }
+            mapping.window?.frame = geometry.frame; mapping.content = geometry.content
+            setViewMapping(mapping)
+            if contentChanged { queueWindowViewState() }
+            return true
         }
         switch viewGate.evaluate(screenRect: rect) {
         case .pass: return true
         case .drop: return false
-        case .confirm: confirmViewSource(); return true
+        case .confirm:
+            if viewPendingMapping?.window != nil {
+                // The verified frame defines what the phone shows and where input lands.
+                guard let geometry = windowGeometry() else {
+                    viewGate.arm(viewPendingMapping!.window!.frame, sizeOnly: true); return false
+                }
+                viewPendingMapping?.window?.frame = geometry.frame
+                viewPendingMapping?.content = geometry.content
+            }
+            confirmViewSource(); return true
         }
     }
 
-    /// Remote Control excludes SideExtend's own windows (Privacy Screen curtain,
-    /// pairing approvals) from what the phone sees. Extend keeps the old filter.
+    /// Remote Control shows SideExtend's workspace window and none of its
+    /// other windows (Privacy Screen curtain, pairing approvals, sheets); see
+    /// OwnWindowCapturePolicy. Extend keeps the old filter.
     fileprivate func captureFilter(_ display: SCDisplay) async throws -> SCContentFilter {
         guard mode == .remote else { return SCContentFilter(display: display, excludingWindows: []) }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-        return SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+        return try await RemoteCapture.displayFilter(display)
+    }
+
+    // MARK: Single windows
+
+    fileprivate func handleWindowViewRequest(_ id: CGWindowID, token: String, restore: Bool) {
+        guard permitsWindowViews, !restore else {
+            if !restore { viewNotice = "This session can't show single windows." }
+            sendDisplayViewState(); return
+        }
+        viewFollow = false; stopFollowTimer()
+        pointerCentering.cancel()
+        viewManualTarget = token
+        if let shown = viewMappingSnapshot.window, shown.id == id, !viewSwitching {
+            raiseWindow(shown, force: true)
+            sendDisplayViewState(); return
+        }
+        switchView(to: .window(id))
+    }
+
+    /// On `queue`: the phone asked which windows it can show.
+    fileprivate func sendWindowList(includePreviews: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard permitsWindowViews, let connection, connectionReady, now - lastWindowListRequest >= 0.5 else { return }
+        lastWindowListRequest = now
+        let capturePreviews = includePreviews && now - lastWindowPreviewRequest >= 2
+        if capturePreviews { lastWindowPreviewRequest = now }
+        windowListTask?.cancel()
+        windowListSeq += 1
+        let seq = windowListSeq
+        windowListTask = Task { [weak self] in
+            let policy = await RemoteCapture.policy()
+            let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            guard !Task.isCancelled else { return }
+            // SCK's order is unspecified: list front to back like the Window menu.
+            let order = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
+                .compactMap { $0[kCGWindowNumber as String] as? UInt32 }
+            let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+            let windows = (content?.windows ?? [])
+                .filter { window in
+                    window.windowLayer == 0 && window.isOnScreen && window.frame.width >= 80 && window.frame.height >= 60
+                        && policy.admits(windowID: window.windowID, pid: window.owningApplication?.processID)
+                        && PhoneArrangementGeometry.valid(window.frame)
+                }
+                .sorted { (rank[$0.windowID] ?? .max) < (rank[$1.windowID] ?? .max) }
+                .prefix(WindowViewWire.maxWindows)
+            self?.queue.async { [weak self] in
+                guard let self, !self.stopped, self.connection === connection, self.permitsWindowViews,
+                      self.windowListSeq == seq else { return }
+                self.sendWindowPayload(WindowViewList(windows: windows.map(Self.windowDescriptor), seq: seq),
+                                       type: WindowViewWire.list)
+            }
+
+            guard capturePreviews else { return }
+            var images: [String: Data] = [:]
+            for window in windows.prefix(WindowViewPreviews.maxItems) {
+                guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime - now < 4 else { break }
+                let own = window.owningApplication?.processID == policy.ownPID
+                if let preview = await Self.captureWindowPreview(window, own: own) {
+                    images[WindowViewWire.token(window.windowID)] = preview
+                }
+            }
+            guard !Task.isCancelled, !images.isEmpty, let previews = WindowViewPreviews(seq: seq, images: images) else { return }
+            self?.queue.async { [weak self] in
+                guard let self, !self.stopped, self.connection === connection, self.permitsWindowViews,
+                      self.windowListSeq == seq else { return }
+                self.sendWindowPayload(previews, type: WindowViewWire.previews)
+            }
+        }
+    }
+
+    private func sendWindowPayload(_ value: some Encodable, type: String) {
+        guard let data = try? JSONEncoder().encode(value),
+              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        object["type"] = type
+        guard let payload = try? JSONSerialization.data(withJSONObject: object),
+              let json = String(data: payload, encoding: .utf8) else { return }
+        sendJSONFrame(json)
+    }
+
+    private static func captureWindowPreview(_ window: SCWindow, own: Bool) async -> Data? {
+        let frame = window.frame
+        let scale = Double(WindowViewPreviews.maxSide) / max(frame.width, frame.height)
+        let config = SCStreamConfiguration()
+        config.width = max(1, Int((frame.width * scale).rounded()))
+        config.height = max(1, Int((frame.height * scale).rounded()))
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        if own { RemoteCapture.excludeChildWindows(config) }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
+              max(image.width, image.height) <= WindowViewPreviews.maxSide,
+              let jpeg = MacScreenPreview.jpeg(image), jpeg.count <= WindowViewPreviews.maxJPEGBytes else { return nil }
+        return jpeg
+    }
+
+    fileprivate static func windowDescriptor(_ window: SCWindow) -> WindowViewDescriptor {
+        let app = window.owningApplication?.applicationName ?? ""
+        let title = window.title.map { String($0.prefix(120)) } ?? ""
+        return WindowViewDescriptor(id: WindowViewWire.token(window.windowID), title: title,
+                                    app: String(app.prefix(60)), frame: window.frame)
+    }
+
+    /// Resizes re-crop the phone's picture: report the new content rect, at most every 150 ms.
+    private func queueWindowViewState() {
+        guard !viewWindowStateQueued else { return }
+        viewWindowStateQueued = true
+        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self else { return }
+            self.viewWindowStateQueued = false
+            if self.viewMappingSnapshot.window != nil { self.sendDisplayViewState() }
+        }
+    }
+
+    /// Pause if the selected window closes, minimizes or leaves this Space.
+    /// The user can wait for it to return or choose another source.
+    private func startWindowWatch() {
+        stopWindowWatch()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.5, repeating: .milliseconds(500), leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in self?.windowWatchTick() }
+        timer.resume()
+        viewWindowWatch = timer
+    }
+
+    fileprivate func stopWindowWatch() {
+        viewWindowWatch?.cancel(); viewWindowWatch = nil
+    }
+
+    private func windowWatchTick() {
+        guard !stopped, let window = viewMappingSnapshot.window else { stopWindowWatch(); return }
+        guard !viewSwitching else { return }
+        let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], window.id) as? [[String: Any]])?.first
+        let unavailable = info?[kCGWindowIsOnscreen as String] as? Bool != true
+            || info?[kCGWindowOwnerPID as String] as? Int32 != window.pid
+        guard unavailable != viewWindowUnavailable else { return }
+        viewWindowUnavailable = unavailable
+        if unavailable {
+            lastPixelBuffer = nil
+            inputInjector?.releaseAll()
+            viewNotice = "The selected window is no longer visible."
+        } else {
+            needsKeyframe = true
+        }
+        sendDisplayViewState()
+    }
+
+    /// From the input path (under its lock): a press or key was refused.
+    fileprivate func windowControlRefused() {
+        queue.async { [weak self] in
+            guard let self, !self.viewWindowUnavailable, let window = self.viewMappingSnapshot.window else { return }
+            self.raiseWindow(window, force: false)
+        }
+    }
+
+    /// Bring the shown window's app forward and raise that window, so the
+    /// next press reaches it. Needs Accessibility for the raise; never posts
+    /// input. At most twice a second unless forced by an explicit pick.
+    private func raiseWindow(_ target: WindowViewTarget, force: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now - lastWindowRaise >= 0.5 else { return }
+        lastWindowRaise = now
+        DispatchQueue.main.async {
+            let app = NSRunningApplication(processIdentifier: target.pid)
+            app?.activate()
+            guard AXIsProcessTrusted() else { return }
+            let element = AXUIElementCreateApplication(target.pid)
+            AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &value) == .success,
+                  let windows = value as? [AXUIElement] else { return }
+            // AX has no public window number: match the window by its frame.
+            let match = windows.first { window in
+                var position: CFTypeRef?, size: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
+                      AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size) == .success,
+                      let position, let size else { return false }
+                var origin = CGPoint.zero, extent = CGSize.zero
+                guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+                      AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return false }
+                return !WindowFrameGeometry.changed(CGRect(origin: origin, size: extent), target.frame, tolerance: 1)
+            }
+            guard let match else { return }
+            AXUIElementPerformAction(match, kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(match, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
     }
 
     // MARK: Follow Mouse
@@ -4819,7 +5291,7 @@ extension MacSender {
                                                 now: ProcessInfo.processInfo.systemUptime) else { return }
         queue.async { [weak self] in
             guard let self, self.viewFollow, self.permitsDisplayViews else { return }
-            self.switchView(to: target)
+            self.switchView(to: .display(target))
         }
     }
 
@@ -4879,5 +5351,53 @@ extension MacSender {
             self.sendJSONFrame(json)
         }
     }
+    func announceRemoteHostSleep() {
+        queue.async { [weak self] in
+            guard let self, self.remoteSessionNonce != nil else { return }
+            self.sendJSONFrame("{\"type\":\"\(WireMessage.hostWillSleep)\"}")
+        }
+    }
     var isRemote: Bool { mode == .remote }
+}
+
+/// ScreenCaptureKit side of OwnWindowCapturePolicy, shared by Remote Control
+/// video, its Windows list and Mac screen previews.
+enum RemoteCapture {
+    /// SCK did not list SideExtend, so its windows cannot be excluded.
+    struct OwnApplicationMissing: Error {}
+
+    static var childWindowsExcludable: Bool {
+        if #available(macOS 14.2, *) { return true }
+        return false
+    }
+
+    /// Allocates the workspace shell where an exception is possible, so SCK
+    /// lists it before its first show.
+    static func policy() async -> OwnWindowCapturePolicy {
+        let number = childWindowsExcludable ? await MainWindow.captureWindowNumber() : nil
+        return OwnWindowCapturePolicy(ownPID: ProcessInfo.processInfo.processIdentifier,
+                                      workspaceWindowNumber: number,
+                                      childWindowsExcludable: childWindowsExcludable)
+    }
+
+    /// The display without SideExtend, except its workspace window. Throws
+    /// rather than capture unfiltered when SideExtend is missing from SCK.
+    static func displayFilter(_ display: SCDisplay) async throws -> SCContentFilter {
+        let policy = await policy()
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        return try displayFilter(display, content: content, policy: policy)
+    }
+
+    static func displayFilter(_ display: SCDisplay, content: SCShareableContent,
+                              policy: OwnWindowCapturePolicy) throws -> SCContentFilter {
+        let own = content.applications.filter { $0.processID == policy.ownPID }
+        guard !own.isEmpty else { throw OwnApplicationMissing() }
+        let workspace = policy.exception(in: content.windows, id: \.windowID, pid: { $0.owningApplication?.processID })
+        return SCContentFilter(display: display, excludingApplications: own, exceptingWindows: workspace.map { [$0] } ?? [])
+    }
+
+    /// Keeps the workspace's sheets and other child windows out of a capture.
+    static func excludeChildWindows(_ config: SCStreamConfiguration) {
+        if #available(macOS 14.2, *) { config.includeChildWindows = false }
+    }
 }

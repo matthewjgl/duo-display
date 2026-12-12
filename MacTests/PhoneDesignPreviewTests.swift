@@ -1,5 +1,7 @@
 import XCTest
 import SwiftUI
+import Network
+import dnssd
 
 @MainActor final class PhoneDesignPreviewTests:XCTestCase {
     func testCompactAndAccessibleLayoutPolicies() {
@@ -21,6 +23,15 @@ import SwiftUI
         XCTAssertTrue(PhoneErrorCopy.summary("NWError.posix timeout").contains("awake"))
         XCTAssertFalse(PhoneErrorCopy.summary("NWError -65570 at 192.168.1.1").contains("192.168"))
         XCTAssertTrue(PhoneErrorCopy.summary("Unknown failure").contains("Diagnostics"))
+    }
+
+    func testFirstRunDiscoveryErrorsDistinguishPermissionAndOrdinaryNetworkFailures() {
+        let denied = DiscoveryGuidance.failure(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied)), on: .phone)
+        XCTAssertEqual(PhoneErrorCopy.summary(denied), "Local discovery is blocked. Check Local Network access in Settings.")
+        for error in [NWError.posix(.ENETDOWN), .posix(.ETIMEDOUT)] {
+            XCTAssertEqual(PhoneErrorCopy.summary(DiscoveryGuidance.failure(error, on: .phone)),
+                           "Local discovery is unavailable. Check the network and refresh Nearby Macs.")
+        }
     }
     func testNarrowSpeedControlAndAccessiblePrimaryActionRender() throws {
         let root = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("build/build10-ui-fixes-20261111/native-previews")
@@ -81,6 +92,120 @@ import SwiftUI
                 .environment(\.dynamicTypeSize, type),
                 size: CGSize(width: width, height: height), to: root.appendingPathComponent(name + ".png"))
         }
+    }
+
+    func testStudioHomeRendersEachPreviewAndConnectionState() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let root = repo.appendingPathComponent("build/studio-home/native-previews")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let logo = try XCTUnwrap(NSImage(contentsOf: repo.appendingPathComponent("iOS/Assets.xcassets/AppLogo.imageset/applogo.png")))
+        // A drawn stand-in desktop, never a capture or the mockup's artwork.
+        let picture = MacScreenPicture(image: try XCTUnwrap(MacScreenPreview.fixtureImage()),
+                                       capturedAt: Date().addingTimeInterval(-11 * 60))
+        let online = PhoneHomeSnapshot(mac: .init(name: "JGL’s MacBook Pro", presence: .online, latencyMs: 23),
+                                       ready: [.wifi, .secondDisplay, .remoteAccess],
+                                       unavailable: [.wiredUSB: "Unverified"])
+        var offline = PhoneHomeSnapshot(mac: .init(name: "JGL’s MacBook Pro", presence: .offline),
+                                        unavailable: [.wifi: "Mac not found", .remoteAccess: "Not set up", .wiredUSB: "Unverified",
+                                                      .secondDisplay: "Mac not reachable"])
+        offline.trackpadUnavailable = "Mac not reachable"
+        var connected = online
+        connected.session = .connected(.wifi)
+        let failure = MacWidgetSnapshot.Failure("Keep SideExtend open on your Mac.", kind: .unreachable)
+        let offOnMac = MacWidgetSnapshot.Failure("On your Mac, turn on Remote Control and Allow widget snapshots in SideExtend.")
+        let examples: [(String, CGFloat, CGFloat, DynamicTypeSize, PhoneHomeSnapshot, PhoneHomeScreenPreview)] = [
+            ("fresh", 402, 874, .large, online, .init(picture: picture, previewsOn: true)),
+            ("refreshing", 402, 874, .large, online, .init(picture: picture, refreshing: true, previewsOn: true)),
+            ("stale-failed", 402, 874, .large, online, .init(picture: picture, failure: failure, previewsOn: true)),
+            ("offline-stale", 402, 874, .large, offline, .init(picture: picture, previewsOn: true)),
+            ("missing", 402, 874, .large, online, .init(previewsOn: true)),
+            ("previews-off", 402, 874, .large, online, .init(previewsOn: false)),
+            ("previews-off-small", 402, 590, .large, online, .init(previewsOn: false)),
+            ("off-on-mac", 402, 874, .large, online, .init(picture: picture, failure: offOnMac, previewsOn: true)),
+            ("connected", 402, 874, .large, connected, .init(picture: picture, previewsOn: true)),
+            ("no-mac", 402, 874, .large, PhoneHomeSnapshot(), .init()),
+            ("small-front", 402, 590, .large, online, .init(picture: picture, previewsOn: true)),
+            ("se-width", 320, 568, .large, offline, .init(picture: picture, failure: failure, previewsOn: true)),
+            ("accessibility3", 402, 2200, .accessibility3, online, .init(picture: picture, previewsOn: true)),
+            ("inner-landscape", 900, 620, .large, online, .init(picture: picture, previewsOn: true)),
+        ]
+        for (name, width, height, type, snapshot, preview) in examples {
+            try renderHosted(PhoneHomeStudio(snapshot: snapshot, preview: preview, logo: Image(nsImage: logo), canConnect: true) { EmptyView() }
+                .environment(\.dynamicTypeSize, type),
+                size: CGSize(width: width, height: height), to: root.appendingPathComponent(name + ".png"))
+        }
+    }
+
+    /// Studio at real screen sizes (safe areas removed). Each render must fit
+    /// without scrolling; `studio-fit/native-previews` holds the evidence.
+    func testStudioHomeFitsCommonScreensWithoutScrolling() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let root = repo.appendingPathComponent("build/studio-fit/native-previews")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let logo = try XCTUnwrap(NSImage(contentsOf: repo.appendingPathComponent("iOS/Assets.xcassets/AppLogo.imageset/applogo.png")))
+        let picture = MacScreenPicture(image: try XCTUnwrap(MacScreenPreview.fixtureImage()),
+                                       capturedAt: Date().addingTimeInterval(-6 * 3600))
+        // The owner's reported state: reachable only through Remote Access.
+        var relayOnly = PhoneHomeSnapshot(mac: .init(name: "JGL’s MacBook Pro", presence: .online, latencyMs: 195),
+                                          ready: [.secondDisplay, .remoteAccess],
+                                          unavailable: [.wifi: "Mac not found", .wiredUSB: "Unverified"])
+        relayOnly.trackpadUnavailable = nil
+        var offline = PhoneHomeSnapshot(mac: .init(name: "JGL’s MacBook Pro", presence: .offline),
+                                        unavailable: [.wifi: "Mac not found", .remoteAccess: "Checking…", .wiredUSB: "Unverified",
+                                                      .secondDisplay: "Mac not reachable"])
+        offline.trackpadUnavailable = "Mac not reachable"
+        var connecting = relayOnly
+        connecting.session = .connecting(.awayFromHome)
+        let preview = PhoneHomeScreenPreview(picture: picture, previewsOn: true)
+        typealias Example = (String, CGFloat, CGFloat, DynamicTypeSize, PhoneHomeSnapshot, PhoneHomeScreenPreview, Bool)
+        let examples: [Example] = [
+            ("duo-cover", 388, 678, .large, relayOnly, preview, false),
+            ("duo-cover-connecting", 388, 678, .large, connecting, preview, true),
+            ("duo-cover-xlarge", 388, 678, .xLarge, relayOnly, preview, false),
+            ("duo-cover-no-mac", 388, 678, .large, PhoneHomeSnapshot(), .init(), false),
+            ("iphone-portrait", 402, 778, .large, relayOnly, preview, false),
+            ("iphone-se", 375, 647, .large, offline, preview, false),
+            ("iphone-se-1st", 320, 548, .large, offline, preview, false),
+            ("iphone-landscape", 750, 381, .large, relayOnly, preview, false),
+            ("duo-inner-portrait", 744, 980, .large, relayOnly, preview, false),
+            ("duo-inner-landscape", 980, 700, .large, relayOnly, preview, false),
+            ("ipad-landscape", 1376, 980, .large, relayOnly, preview, false),
+            ("accessibility2", 402, 778, .accessibility2, relayOnly, preview, false),
+        ]
+        for (name, width, height, type, snapshot, preview, card) in examples {
+            try renderHosted(PhoneHomeStudio(snapshot: snapshot, preview: preview, logo: Image(nsImage: logo), canConnect: true) {
+                if card {
+                    PhoneHomeCard {
+                        HStack { ProgressView(); Text("JGL’s MacBook Pro: Contacting the relay service…").font(.subheadline); Spacer() }
+                    }
+                }
+            }
+            .environment(\.dynamicTypeSize, type),
+            size: CGSize(width: width, height: height), to: root.appendingPathComponent(name + ".png"))
+        }
+    }
+
+    func testStudioTilesFitOrFallBackToRows() {
+        XCTAssertEqual(StudioTileWidth(contentWidth: 349, spacing: 8, textSize: .large)?.single, 81)
+        XCTAssertNotNil(StudioTileWidth(contentWidth: 292, spacing: 8, textSize: .large), "320-point screens keep the grid")
+        XCTAssertNil(StudioTileWidth(contentWidth: 349, spacing: 8, textSize: .xxxLarge))
+        XCTAssertNil(StudioTileWidth(contentWidth: 900, spacing: 8, textSize: .accessibility1), "Accessibility sizes use rows")
+        XCTAssertEqual(StudioLayout(size: CGSize(width: 377, height: 650), textSize: .large), .stacked)
+        XCTAssertEqual(StudioLayout(size: CGSize(width: 750, height: 381), textSize: .large), .sideBySide)
+        XCTAssertEqual(StudioLayout(size: CGSize(width: 744, height: 980), textSize: .large), .stacked)
+        XCTAssertEqual(StudioLayout(size: CGSize(width: 750, height: 381), textSize: .accessibility1), .stacked)
+    }
+
+    func testStudioPreviewKeepsTheMacScreenShape() {
+        XCTAssertEqual(StudioFit.heroAspect(width: nil, height: nil), 1.6, "16:10 before the first picture")
+        XCTAssertEqual(StudioFit.heroAspect(width: 3024, height: 1964), 3024 / 1964, accuracy: 0.0001)
+        XCTAssertEqual(StudioFit.heroAspect(width: 1920, height: 1080), 16 / 9, accuracy: 0.0001)
+        XCTAssertEqual(StudioFit.heroAspect(width: 5120, height: 1440), 2.4, "32:9 is shown whole in a 2.4:1 frame")
+        XCTAssertEqual(StudioFit.heroAspect(width: 1440, height: 2560), 1.25, "Portrait is shown whole in a 5:4 frame")
+        // The screen area inside the frame's border keeps the shape both ways.
+        let height = StudioFit.heroHeight(width: 352, aspect: 1.6)
+        XCTAssertEqual((352 - 18) / (height - 18), 1.6, accuracy: 0.01)
+        XCTAssertEqual(StudioFit.heroWidth(height: height, aspect: 1.6), 352, accuracy: 1)
     }
 
     func testHomeLatencyQualityAndHeadlineUseMeasuredValuesOnly() {

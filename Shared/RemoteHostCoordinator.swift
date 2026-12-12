@@ -13,7 +13,14 @@ import CryptoKit
 @MainActor
 final class RemoteHostCoordinator {
     struct Peer: Equatable { let id: String; let name: String }
-    struct StreamRequest { let peer: Peer; let nonce: Data; let endpoint: NWEndpoint; let attempt: UInt64; let mode: RemoteAccess.Mode }
+    struct StreamRequest {
+        let peer: Peer
+        let nonce: Data
+        let endpoint: NWEndpoint
+        let attempt: UInt64
+        let mode: RemoteAccess.Mode
+        let localDesktop: Bool
+    }
     /// Events a stream reports back; the coordinator checks the attempt.
     struct StreamEvents { let established: (NWEndpoint.Port) -> Void; let ended: (String) -> Void }
     struct Handle { let stop: () -> Void }
@@ -43,6 +50,10 @@ final class RemoteHostCoordinator {
         /// lock / logout / revoked capture or control permission ends it.
         var monitorInterval: TimeInterval = 2
         var trackpadAvailability: (() -> String?)? = nil
+        /// The phone's paired TLS listener on this Mac, which answers
+        /// `widgetSnapshotV1`. nil when it isn't listening.
+        var previewPort: (String) -> NWEndpoint.Port? = { _ in nil }
+        var previewTimeout: TimeInterval = 15
     }
 
     private(set) var active: Active?
@@ -60,6 +71,9 @@ final class RemoteHostCoordinator {
     private var enabled = false
     private var attemptCounter: UInt64 = 0
     private var session: Session?
+    /// At most one relayed preview exchange per phone. It never touches the
+    /// Remote Control session or its listener ownership.
+    private var previews: [String: RemoteSplice] = [:]
 
     /// One loopback dial, together with its current path and proof deadline.
     private final class Carrier {
@@ -83,23 +97,28 @@ final class RemoteHostCoordinator {
     private final class Session {
         let attempt: UInt64, peer: Peer, nonce: Data, tag: String, candidates: [String]
         let mode: RemoteAccess.Mode
+        let requiresTailscale: Bool
         var local = false
         var wired = false
         var port: RemoteLoopbackPort?
         var carrier: Carrier?
+        var pendingWiFiStream: NWConnection?
         var relayOnly = false
         var tasks: [Task<Void, Never>] = []
         var stream: Handle?
         var ended = false
-        init(attempt: UInt64, peer: Peer, nonce: Data, tag: String, candidates: [String], mode: RemoteAccess.Mode) {
+        init(attempt: UInt64, peer: Peer, nonce: Data, tag: String, candidates: [String], mode: RemoteAccess.Mode,
+             requiresTailscale: Bool) {
             self.attempt = attempt; self.peer = peer; self.nonce = nonce; self.tag = tag; self.candidates = candidates
             self.mode = mode
+            self.requiresTailscale = requiresTailscale
         }
         func tearDown() {
             guard !ended else { return }
             ended = true
             tasks.forEach { $0.cancel() }; tasks = []
             carrier?.cancel(); carrier = nil
+            pendingWiFiStream?.cancel(); pendingWiFiStream = nil
             port?.cancel(); port = nil
             stream?.stop(); stream = nil
         }
@@ -243,7 +262,11 @@ final class RemoteHostCoordinator {
         refresh()
     }
 
-    func shutdown(reason: String) { endSession(reason); closeMailboxes(); onChange?() }
+    func shutdown(reason: String) {
+        endSession(reason); closeMailboxes()
+        previews.values.forEach { $0.cancel() }; previews = [:]
+        onChange?()
+    }
 
     func endLocalSession() {
         if session?.local == true, session?.wired == false { endSession("Trusted-phone connections were turned off on the Mac.") }
@@ -253,9 +276,14 @@ final class RemoteHostCoordinator {
     /// key and the fresh purpose-specific challenge. The address is the
     /// authenticated socket's actual peer, with the requested listener port.
     func handleLocal(_ peerID: String, request: TrustedConnections.RemoteRequest) -> TrustedConnections.RemoteReply {
-        guard enabled, deps.allowed(peerID), (try? deps.key(peerID)) != nil,
-              let peer = deps.peers().first(where: { $0.id == peerID }) else {
+        guard (try? deps.key(peerID)) != nil, let peer = deps.peers().first(where: { $0.id == peerID }) else {
             return .init(error: "Remote Control is off for this phone on the Mac.", relay: nil)
+        }
+        guard enabled else {
+            return .init(error: "On the Mac, open SideExtend → Remote Control and turn on Allow Remote Control.", relay: nil)
+        }
+        guard deps.allowed(peerID) else {
+            return .init(error: "On the Mac, open SideExtend → Remote Control and allow this phone under Devices.", relay: nil)
         }
         let relay = mailboxStates[peerID] == "Reachable" ? deps.server() : nil
         if let error = availability(for: request.mode) { return .init(error: error, relay: relay) }
@@ -276,9 +304,44 @@ final class RemoteHostCoordinator {
         if session != nil { endSession("Replaced by a newer request from the same phone.") }
         let session = makeSession(peer: peer, nonce: desktop.nonce, tag: "", candidates: [], mode: request.mode)
         session.local = true
+        if request.streamOnControl {
+            monitor(session)
+            let attempt = session.attempt
+            return .init(error: nil, relay: relay, attachWiFiStream: { [weak self] connection in
+                guard let self, self.isCurrent(attempt), let session = self.session else { connection.cancel(); return }
+                self.serveWiFiControlStream(connection, session: session)
+            })
+        }
         serveStream(session, at: desktop.endpoint)
         monitor(session)
         return .init(error: nil, relay: relay)
+    }
+
+    private func serveWiFiControlStream(_ connection: NWConnection, session: Session) {
+        session.pendingWiFiStream = connection
+        let attempt = session.attempt
+        do {
+            session.port = try RemoteLoopbackPort(onConnection: { [weak self] local in
+                Task { @MainActor in
+                    guard let self, self.isCurrent(attempt), let current = self.session,
+                          let network = current.pendingWiFiStream else { local.cancel(); return }
+                    current.pendingWiFiStream = nil
+                    let carrier = Carrier(local)
+                    current.carrier = carrier
+                    carrier.splice = RemoteSplice.direct(remote: network, local: local) { [weak self] _, _ in
+                        guard let self, self.isCurrent(attempt) else { return }
+                        self.endSession("The Wi-Fi stream connection closed.")
+                    }
+                }
+            }, onReady: { [weak self] port in
+                Task { @MainActor in
+                    guard let self, self.isCurrent(attempt), let current = self.session, current.stream == nil else { return }
+                    self.serveStream(current, at: .hostPort(host: "127.0.0.1", port: port))
+                }
+            })
+        } catch {
+            endSession("Could not open a local port for the Wi-Fi stream.")
+        }
     }
 
     func cableAvailability(for peerID: String) -> String? {
@@ -340,8 +403,7 @@ final class RemoteHostCoordinator {
         var state = replay[peerID] ?? RemoteReplayGuard()
         defer { replay[peerID] = state }
         guard let signal = try? RemoteSignal.open(payload, keys: keys, route: keys.macRoute, expectFrom: peerID,
-                                                  expectTo: deps.ownID, replay: &state),
-              [.connect, .extend, .probe].contains(signal.kind) else { return }   // forged / stale / replayed / wrong peer: ignored
+                                                  expectTo: deps.ownID, replay: &state) else { return }
         if signal.kind == .probe {
             // Existing-pair relay link: prove key possession for this nonce; start nothing.
             if deps.allowed(peerID) {
@@ -353,10 +415,15 @@ final class RemoteHostCoordinator {
             else { reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: "Remote Control is turned off for this phone on the Mac.") }
             return
         }
+        if signal.kind == .preview {
+            carryPreview(for: peerID, keys: keys, request: signal.nonce)
+            return
+        }
+        guard let mode = signal.kind.requestedMode else { return }
         guard deps.allowed(peerID) else {
             reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: "Remote Control is turned off for this phone on the Mac."); return
         }
-        if let reason = deps.availability() {
+        if let reason = availability(for: mode) {
             reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: reason); return
         }
         if let current = session, current.peer.id != peerID {
@@ -365,23 +432,51 @@ final class RemoteHostCoordinator {
         // Same phone again (retry after cancel/network change): the new attempt replaces the old.
         if session != nil { endSession("Replaced by a newer request from the same phone.") }
         let peer = deps.peers().first { $0.id == peerID } ?? Peer(id: peerID, name: "Phone")
-        start(peer: peer, keys: keys, signal: signal)
+        start(peer: peer, keys: keys, signal: signal, mode: mode)
     }
 
-    private func reply(_ kind: RemoteSignal.Kind, to peer: String, keys: RemoteAccess.Keys, request: Data, reason: String? = nil) {
+    private func reply(_ kind: RemoteSignal.Kind, to peer: String, keys: RemoteAccess.Keys, request: Data,
+                       reason: String? = nil, requiresTailscale: Bool = false) {
         let signal = RemoteSignal(kind: kind, from: deps.ownID, to: peer, nonce: RemoteSignal.freshNonce(),
                                   timestamp: Date().timeIntervalSince1970, reason: reason, replyTo: request,
-                                  supportsSecondDisplay: kind == .probeOK ? true : nil)
+                                  supportsSecondDisplay: kind == .probeOK ? true : nil,
+                                  supportsTrackpad: kind == .probeOK ? true : nil,
+                                  supportsPreview: kind == .probeOK ? true : nil, requiresTailscale: requiresTailscale)
         guard let sealed = try? signal.seal(keys: keys, route: keys.phoneRoute) else { return }
         mailboxes[peer]?.send(to: keys.phoneRoute, sealed)
     }
 
+    /// Pipes one TLS connection from the phone, through the relay, to the
+    /// phone's own paired listener. The listener then runs the usual PSK
+    /// handshake, challenge proof and screen-preview checks; the relay and
+    /// this splice only carry ciphertext.
+    private func carryPreview(for peerID: String, keys: RemoteAccess.Keys, request: Data) {
+        guard deps.allowed(peerID) else {
+            reply(.declined, to: peerID, keys: keys, request: request,
+                  reason: "Remote Control is turned off for this phone on the Mac."); return
+        }
+        guard let server = deps.server(), let port = deps.previewPort(peerID) else {
+            reply(.declined, to: peerID, keys: keys, request: request,
+                  reason: "Screen previews aren’t available on this Mac right now. Keep SideExtend open and try again."); return
+        }
+        previews.removeValue(forKey: peerID)?.cancel()
+        let local = NWConnection(to: .hostPort(host: "127.0.0.1", port: port), using: .tcp)
+        previews[peerID] = RemoteSplice.relay(server: server, tag: keys.relayTag(nonce: request), role: .mac, local: local,
+                                              timeout: deps.previewTimeout, onEnd: { [weak self] splice, _ in
+            Task { @MainActor in
+                guard let self, self.previews[peerID] === splice else { return }
+                self.previews[peerID] = nil
+            }
+        })
+        reply(.accepted, to: peerID, keys: keys, request: request)
+    }
+
     // MARK: Attempt lifecycle
 
-    private func start(peer: Peer, keys: RemoteAccess.Keys, signal: RemoteSignal) {
+    private func start(peer: Peer, keys: RemoteAccess.Keys, signal: RemoteSignal, mode: RemoteAccess.Mode) {
         guard let server = deps.server() else { return }
         let s = makeSession(peer: peer, nonce: signal.nonce, tag: keys.relayTag(nonce: signal.nonce), candidates: signal.candidates,
-                            mode: signal.kind == .extend ? .secondDisplay : .desktop)
+                            mode: mode, requiresTailscale: signal.requiresTailscale)
         let attempt = s.attempt
         do {
             s.port = try RemoteLoopbackPort(onConnection: { [weak self] local in
@@ -396,14 +491,15 @@ final class RemoteHostCoordinator {
                 }
             })
         } catch { endSession("Could not open a local port for Remote Control."); return }
-        reply(.accepted, to: peer.id, keys: keys, request: signal.nonce)
+        reply(.accepted, to: peer.id, keys: keys, request: signal.nonce, requiresTailscale: s.requiresTailscale)
         monitor(s)
     }
 
     private func makeSession(peer: Peer, nonce: Data, tag: String, candidates: [String],
-                             mode: RemoteAccess.Mode = .desktop) -> Session {
+                             mode: RemoteAccess.Mode = .desktop, requiresTailscale: Bool = false) -> Session {
         attemptCounter &+= 1
-        let new = Session(attempt: attemptCounter, peer: peer, nonce: nonce, tag: tag, candidates: candidates, mode: mode)
+        let new = Session(attempt: attemptCounter, peer: peer, nonce: nonce, tag: tag, candidates: candidates,
+                          mode: mode, requiresTailscale: requiresTailscale)
         session = new
         active = Active(peer: peer, path: .connecting, started: Date(), attempt: new.attempt)
         return new
@@ -411,7 +507,9 @@ final class RemoteHostCoordinator {
 
     private func serveStream(_ session: Session, at endpoint: NWEndpoint) {
         let attempt = session.attempt
-        let request = StreamRequest(peer: session.peer, nonce: session.nonce, endpoint: endpoint, attempt: attempt, mode: session.mode)
+        let request = StreamRequest(peer: session.peer, nonce: session.nonce, endpoint: endpoint,
+                                    attempt: attempt, mode: session.mode,
+                                    localDesktop: session.local && !session.wired && session.mode == .desktop)
         session.stream = deps.startStream(request, StreamEvents(
             established: { [weak self] port in Task { @MainActor in self?.established(attempt, clientPort: port) } },
             ended: { [weak self] reason in Task { @MainActor in
@@ -471,13 +569,18 @@ final class RemoteHostCoordinator {
     /// the window, else the relay. All probes/timers belong to the attempt.
     private func carry(_ local: NWConnection, server: RemoteAccess.Server, attempt: UInt64) {
         guard let s = session, s.attempt == attempt else { local.cancel(); return }
-        if s.carrier?.splice?.isDirect == true { s.relayOnly = true }
+        if !s.requiresTailscale, s.carrier?.splice?.isDirect == true { s.relayOnly = true }
         s.carrier?.cancel()
         let carrier = Carrier(local)
         s.carrier = carrier
         let tag = s.tag
-        let relay = { [weak self, weak carrier] in
+        let requiresTailscale = s.requiresTailscale
+        let directUnavailable = { [weak self, weak carrier] in
             guard let self, let carrier, self.isCurrent(attempt), self.session?.carrier === carrier else { return }
+            if requiresTailscale {
+                self.endSession("Couldn’t reach this iPhone over Tailscale. Check Tailscale on both devices and try again.", tellPhone: true)
+                return
+            }
             carrier.splice = RemoteSplice.relay(server: server, tag: tag, role: .mac, local: carrier.local,
                                                 onEnd: { [weak self, weak carrier] splice, reason in
                 Task { @MainActor in
@@ -487,10 +590,20 @@ final class RemoteHostCoordinator {
                 }
             })
         }
-        let candidates = s.candidates.compactMap(RemoteAccess.Server.init).prefix(6)
-        guard !s.relayOnly, !candidates.isEmpty else { relay(); return }
-        for candidate in candidates {
-            let probe = NWConnection(to: candidate.endpoint, using: .tcp)
+        let localTailnetAddresses = requiresTailscale ? RemoteAccessClient.localCandidates(port: 1, scope: .tailscale)
+            .compactMap { RemoteAccess.Server($0)?.host } : []
+        let probes = s.candidates.compactMap(RemoteAccess.Server.init).prefix(6).compactMap { candidate -> NWConnection? in
+            let parameters = NWParameters.tcp
+            if requiresTailscale {
+                guard candidate.webSocketURL == nil, RemoteAccess.isTailscaleAddress(candidate.host),
+                      let localHost = localTailnetAddresses.first(where: { $0.contains(":") == candidate.host.contains(":") })
+                else { return nil }
+                parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(localHost), port: .any)
+            }
+            return NWConnection(to: candidate.endpoint, using: parameters)
+        }
+        guard !s.relayOnly, !probes.isEmpty else { directUnavailable(); return }
+        for probe in probes {
             carrier.probes.append(probe)
             probe.stateUpdateHandler = { [weak self, weak carrier, weak probe] state in
                 guard case .ready = state else { return }
@@ -506,13 +619,13 @@ final class RemoteHostCoordinator {
             }
             probe.start(queue: .main)
         }
-        let window = deps.directWindow
+        let window = requiresTailscale ? max(5, deps.directWindow) : deps.directWindow
         carrier.deadline = Task { [weak self, weak carrier] in
             try? await Task.sleep(nanoseconds: UInt64(window * 1_000_000_000))
             guard !Task.isCancelled, let self, let carrier, self.isCurrent(attempt),
                   self.session?.carrier === carrier, carrier.splice == nil else { return }
             carrier.probes.forEach { $0.cancel() }; carrier.probes = []
-            relay()
+            directUnavailable()
         }
     }
 
@@ -521,18 +634,17 @@ final class RemoteHostCoordinator {
             Task { @MainActor in
                 guard let self, let carrier, self.isCurrent(attempt), let session = self.session,
                       session.carrier === carrier, carrier.splice === splice else { return }
-                session.relayOnly = true
+                if !session.requiresTailscale { session.relayOnly = true }
                 carrier.cancel()
             }
         }
-        let timeout = deps.directAuthenticationTimeout
+        let timeout = session?.requiresTailscale == true ? max(5, deps.directAuthenticationTimeout) : deps.directAuthenticationTimeout
         carrier.deadline = Task { [weak self, weak carrier] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             guard !Task.isCancelled, let self, let carrier, self.isCurrent(attempt), let session = self.session,
                   session.carrier === carrier, !carrier.authenticated else { return }
-            // TCP reachability is tentative. Once TLS has begun, cancel this
-            // dial and let the sender open a fresh TLS transcript over the relay.
-            session.relayOnly = true
+            // TCP reachability is tentative. The sender must open a fresh TLS transcript after a failed dial.
+            if !session.requiresTailscale { session.relayOnly = true }
             carrier.cancel()
         }
     }

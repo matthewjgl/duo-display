@@ -174,59 +174,30 @@ final class MacHomeWidgetStateTests: XCTestCase {
 
     // MARK: Connect
 
-    /// Runs the decision the way the app does: every 100 ms from the tap, with
-    /// LAN proof arriving at `lanAt` seconds if ever, until it picks a route.
-    private func connect(cable: Bool = false, charging: Bool = false, lanAt: TimeInterval? = nil, lan: MacHomeWidgetState.LANProof = .positive,
-                         wifi: MacHomeWidgetState.Reading = .notChecked, relay: Bool = true,
-                         phone: MacHomeWidgetState.PhonePath = .unknown) -> (route: DesktopConnectionRoute, after: TimeInterval) {
-        for step in 0...40 {
-            let elapsed = Double(step) / 10
-            let proof = lanAt.map { elapsed >= $0 ? lan : .unknown } ?? .unknown
-            if case .route(let route) = MacHomeWidgetState.connectBest(elapsed: elapsed, cableVerified: cable, mayHaveCable: charging,
-                                                                       lanProof: proof, wifi: wifi, relayConfigured: relay, phone: phone) {
-                return (route, elapsed)
-            }
-        }
-        XCTFail("Connect never decided")
-        return (.usb, .infinity)
+    private func connect(elapsed: TimeInterval = 0, cable: Bool = false, charging: Bool = false,
+                         cellularOnly: Bool = false, relay: Bool = true) -> MacHomeWidgetState.ConnectDecision {
+        MacHomeWidgetState.connectBest(elapsed: elapsed, cableVerified: cable, mayHaveCable: charging,
+                                       cellularOnly: cellularOnly, relayConfigured: relay)
     }
 
     func testConnectUsesTheCableFirstAndWaitsForItOnlyWhileCharging() {
-        XCTAssertEqual(connect(cable: true, lanAt: 0).route, .usb)
-        let charging = connect(charging: true, lanAt: 0, phone: .local)
-        XCTAssertEqual(charging.route, .wifi)
-        XCTAssertEqual(charging.after, MacHomeWidgetState.cableProofWait, accuracy: 0.05, "A possible cable gets its window first")
-        XCTAssertEqual(connect(lanAt: 0, phone: .local).after, 0, "Not charging: no cable wait")
+        XCTAssertEqual(connect(cable: true, cellularOnly: true), .route(.usb))
+        XCTAssertEqual(connect(charging: true), .wait)
+        XCTAssertEqual(connect(elapsed: MacHomeWidgetState.cableProofWait, charging: true), .route(.wifi))
     }
 
-    func testColdLaunchWaitsForALANAnswerThatArrivesInTime() {
-        let fresh = MacHomeWidgetState.Reading.ready(checked: now)
-        let result = connect(lanAt: 0.6, wifi: fresh, phone: .local)
-        XCTAssertEqual(result.route, .wifi)
-        XCTAssertEqual(result.after, 0.6, accuracy: 0.05)
-    }
-
-    func testColdLaunchGoesAwayFromHomeWhenNoLANAnswerComes() {
-        let result = connect(lanAt: nil, wifi: .ready(checked: now), phone: .local)
-        XCTAssertEqual(result.route, .awayFromHome)
-        XCTAssertEqual(result.after, MacHomeWidgetState.lanProofWait, accuracy: 0.05)
-        XCTAssertEqual(connect(lanAt: 0.3, lan: .negative, phone: .local).route, .awayFromHome, "The Mac is not on this network")
+    func testColdLaunchStartsWiFiBeforeRelayWithNoAvailabilityReading() {
+        XCTAssertEqual(connect(), .route(.wifi))
+        XCTAssertEqual(connect(elapsed: 1.5), .route(.wifi))
     }
 
     func testCellularOnlyGoesAwayFromHomeWithoutWaiting() {
-        let result = connect(lanAt: nil, wifi: .ready(checked: now), phone: .cellularOnly)
-        XCTAssertEqual(result.route, .awayFromHome)
-        XCTAssertEqual(result.after, 0)
+        XCTAssertEqual(connect(cellularOnly: true), .route(.awayFromHome))
     }
 
     func testANewerRelayCheckDoesNotEraseAFreshWiFiReading() throws {
         let mac = state(wifi: .init(ready: true, at: now), relay: .init(ready: true, at: now.addingTimeInterval(60)))
-        let wifi = mac.reading(.wifi, at: now.addingTimeInterval(90))
-        XCTAssertEqual(wifi, .ready(checked: now))
-        XCTAssertEqual(MacHomeWidgetState.connectBest(elapsed: 0, cableVerified: false, mayHaveCable: false, lanProof: .unknown,
-                                                      wifi: wifi, relayConfigured: true, phone: .local), .wait,
-                       "Wi-Fi stays a candidate while the LAN answer is pending")
-        XCTAssertEqual(connect(lanAt: 0.4, wifi: wifi, phone: .local).route, .wifi)
+        XCTAssertEqual(mac.reading(.wifi, at: now.addingTimeInterval(90)), .ready(checked: now))
     }
 
     func testAFreshFailedWiFiCheckOutranksAnOlderSighting() throws {
@@ -235,33 +206,16 @@ final class MacHomeWidgetStateTests: XCTestCase {
         mac.route = .wifi
         let wifi = mac.reading(.wifi, at: now.addingTimeInterval(10))
         XCTAssertEqual(wifi, .notReady(checked: now), "The per-route reading wins over the first release's sighting")
-        let result = connect(lanAt: nil, wifi: wifi, phone: .local)
-        XCTAssertEqual(result.route, .awayFromHome)
-        XCTAssertEqual(result.after, 0, "A known Wi-Fi failure does not wait")
-        XCTAssertEqual(connect(lanAt: 0, wifi: wifi, phone: .local).route, .wifi, "A current LAN answer still wins")
-    }
-
-    func testAStaleWiFiReadingWaitsForTheLANThenGoesAwayFromHome() {
-        // Rule 4: no answer yet, so wait up to the LAN window; rule 5: the
-        // window ends without one, so Away from Home.
-        let result = connect(lanAt: nil, wifi: .stale, phone: .local)
-        XCTAssertEqual(result.route, .awayFromHome)
-        XCTAssertEqual(result.after, MacHomeWidgetState.lanProofWait, accuracy: 0.05)
     }
 
     func testWithoutARelayConnectAlwaysUsesWiFi() {
-        for wifi in [MacHomeWidgetState.Reading.notReady(checked: now), .stale, .notChecked, .ready(checked: now)] {
-            for phone in [MacHomeWidgetState.PhonePath.unknown, .local, .cellularOnly] {
-                XCTAssertEqual(connect(lanAt: nil, lan: .negative, wifi: wifi, relay: false, phone: phone).route, .wifi)
-                XCTAssertEqual(connect(lanAt: nil, wifi: wifi, relay: false, phone: phone).after, 0)
-            }
-        }
+        XCTAssertEqual(connect(relay: false), .route(.wifi))
+        XCTAssertEqual(connect(cellularOnly: true, relay: false), .route(.wifi))
     }
 
     func testAFirstReleaseStateRoutesFromItsSighting() throws {
         let v1 = MacHomeWidgetState(peerID: "paired", name: "Studio", token: UUID(), lastSeen: now, route: .wifi)
         XCTAssertEqual(v1.reading(.wifi, at: now.addingTimeInterval(30)), .ready(checked: now))
-        XCTAssertEqual(connect(lanAt: 0.2, wifi: v1.reading(.wifi, at: now), phone: .local).route, .wifi)
         let viaRelay = MacHomeWidgetState(peerID: "paired", name: "Studio", token: UUID(), lastSeen: now, route: .relay)
         XCTAssertEqual(viaRelay.reading(.wifi, at: now), .notChecked)
         XCTAssertEqual(viaRelay.reading(.awayFromHome, at: now), .ready(checked: now))
@@ -299,8 +253,11 @@ final class MacHomeWidgetStateTests: XCTestCase {
         let trackpad = MacWidgetActionTile(.trackpad, state: noRelay, now: now)
         XCTAssertEqual(trackpad.detail, "Needs Wi-Fi")
         XCTAssertEqual(noRelay.action(for: trackpad.url, selectedPeer: "paired"), .trackpad)
-        XCTAssertEqual(MacWidgetActionTile(.trackpad, state: state(), now: now).detail, "Wi-Fi only",
-                       "Mac support for Trackpad is unknown until a tap, so the tile stays tappable")
+        let remoteMac = state(wifi: .init(ready: false, at: now), relay: .init(ready: true, at: now))
+        let remoteTrackpad = MacWidgetActionTile(.trackpad, state: remoteMac, now: now)
+        XCTAssertEqual(remoteTrackpad.detail, "Check in app")
+        XCTAssertEqual(remoteTrackpad.tone, .attention)
+        XCTAssertEqual(remoteMac.action(for: remoteTrackpad.url, selectedPeer: "paired"), .trackpad)
         for quick in MacQuickAction.allCases {
             let unpaired = MacWidgetActionTile(quick, state: nil, now: now)
             XCTAssertEqual(unpaired.detail, "Pair a Mac")

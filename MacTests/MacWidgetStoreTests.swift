@@ -139,6 +139,35 @@ final class MacWidgetStoreTests: XCTestCase {
         XCTAssertNil(store.stored?.preview)
     }
 
+    func testTurningOnAgainKeepsTheRunningRefreshButOffDropsIt() throws {
+        let token = try XCTUnwrap(store.stored?.token)
+        let snapshot = try XCTUnwrap(MacWidgetSnapshot(jpeg: try XCTUnwrap(MacScreenPreview.jpeg(frame)), capturedAt: time))
+        guard case let .ready(job) = store.beginRefresh(for: "mac-a", token: token) else {
+            return XCTFail("Expected a refresh job")
+        }
+        let before = store.generation
+        store.setScreenPreviews(true)
+        XCTAssertEqual(store.generation, before, "Already on: nothing to invalidate")
+        XCTAssertTrue(store.finishRefresh(job, snapshot: snapshot))
+
+        time = time.addingTimeInterval(60)
+        guard case let .ready(next) = store.beginRefresh(for: "mac-a", token: token) else {
+            return XCTFail("Expected a refresh job")
+        }
+        settings.set(false, forKey: MacHomeWidgetState.showScreenKey)
+        store.setScreenPreviews(false)
+        settings.set(true, forKey: MacHomeWidgetState.showScreenKey)
+        store.setScreenPreviews(true)
+        let later = try XCTUnwrap(MacWidgetSnapshot(jpeg: try XCTUnwrap(MacScreenPreview.jpeg(frame)), capturedAt: time))
+        guard case let .ready(fresh) = store.beginRefresh(for: "mac-a", token: token) else {
+            return XCTFail("Opting in again should allow an immediate refresh")
+        }
+        XCTAssertFalse(store.finishRefresh(next, snapshot: later), "A refresh from before an opt-out never lands")
+        XCTAssertNil(store.stored?.preview)
+        XCTAssertEqual(files, [])
+        XCTAssertTrue(store.finishRefresh(fresh, snapshot: later))
+    }
+
     func testSwitchingMacsWhileEncodingNeverShowsTheOldMacsPicture() throws {
         let job = try capture("mac-a")
         store.write(mac("mac-b"))

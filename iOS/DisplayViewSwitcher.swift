@@ -13,6 +13,9 @@ struct SessionControlOverlay: View {
     var desktopRoute: DesktopConnectionRoute?
     @Binding var viewOnly: Bool
     var stream: SessionStreamBridge
+    /// The Control Deck has its own gear button; the floating handle would
+    /// cover its toolbar.
+    var showsHandle = true
     var openSettings: () -> Void
 
     @AppStorage("sessionControlX") private var x = 1.0
@@ -34,7 +37,7 @@ struct SessionControlOverlay: View {
                 })
                 .transition(.opacity)
             }
-            bubble
+            if showsHandle { bubble }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isOpen)
         .onPreferenceChange(SessionBubbleFrame.self) { bubbleFrame = $0 }
@@ -206,6 +209,7 @@ private struct SessionPanelHost: View {
     @AppStorage("remoteFillsScreen") private var matchMacResolution = true
     @AppStorage(PhoneStreamingOptions.key) private var storedOptions = PhoneStreamingOptions().encoded
     @AppStorage(PhoneStreamingOptions.volumeKey) private var volume = 1.0
+    @AppStorage(SessionPanelArrangement.storageKey) private var arrangement = SessionPanelArrangement.standard
     @State private var sheet: SessionPanelSheet?
     @State private var alert: SessionPanelAlert?
     @State private var disconnecting = false
@@ -213,7 +217,8 @@ private struct SessionPanelHost: View {
     private var options: PhoneStreamingOptions { PhoneStreamingOptions.decode(storedOptions) ?? .init() }
 
     var body: some View {
-        SessionControlPanel(snapshot: SessionPanelSnapshot(facts), avoiding: avoiding, perform: perform, close: dismiss)
+        SessionControlPanel(snapshot: SessionPanelSnapshot(facts), arrangement: $arrangement, avoiding: avoiding,
+                            perform: perform, close: dismiss)
             .onAppear { stream.refresh() }
             .sheet(item: $sheet) { sheet in
                 switch sheet {
@@ -264,9 +269,8 @@ private struct SessionPanelHost: View {
     private var facts: SessionPanelFacts {
         var facts = SessionPanelFacts()
         facts.macName = macName
-        facts.latencyMs = live.latencyMs.isFinite && live.latencyMs > 0 ? live.latencyMs : nil
-        facts.fps = live.fps > 0 ? live.fps : nil
-        facts.mbps = receiver.perf.mbps > 0 ? receiver.perf.mbps : nil
+        facts.applyMetrics(perf: receiver.perf, liveLatencyMs: live.latencyMs, liveFps: live.fps,
+                           liveActive: showLatencyHUD)
         facts.route = SessionRouteLabel(phase: receiver.link.phase, desktopRoute: desktopRoute,
                                         path: receiver.remoteConnectionPath)
         facts.notice = receiver.privacyMessage
@@ -302,7 +306,9 @@ private struct SessionPanelHost: View {
             if visible { receiver.hidePhoneKeyboard() } else { receiver.showPhoneKeyboard() }
         case .inputMode:
             if case .mode(let mode) = input { inputMode = mode.rawValue }
-        case .deskMode: deskMode?.wrappedValue.toggle()
+        case .deskMode:
+            deskMode?.wrappedValue.toggle()
+            dismiss()
         case .viewOnly: viewOnly.toggle()
         case .displays: sheet = .displays
         case .followMouse: receiver.setFollowMouse(receiver.displayViewState?.follow != true)
@@ -511,6 +517,8 @@ enum ScreenText {
 extension StreamReceiver {
     @MainActor
     func disconnectFromSessionControls(completion: @escaping () -> Void) {
+        // A Disconnect the user chose also keeps the cable from reconnecting.
+        holdCable()
         // Retire Away from Home first so it cannot reconnect after a user disconnect.
         let remote = RemoteAccessClient.shared
         if remote.ownsSession { remote.userDisconnect(completion: completion) }
@@ -518,8 +526,9 @@ extension StreamReceiver {
     }
 }
 
-/// Which Mac display the stream shows, as a sheet from the session panel.
-private struct SessionDisplays: View {
+/// Which Mac display the stream shows, as a sheet from the session panel
+/// or the Control Deck's display button.
+struct SessionDisplays: View {
     @ObservedObject var receiver: StreamReceiver
     @Environment(\.dismiss) private var dismiss
 
@@ -555,6 +564,7 @@ private struct SessionDisplays: View {
                     } footer: {
                         if let notice = state.notice { Text(notice) }
                     }
+                    if receiver.macSupportsWindowViews { SessionWindowPicker(receiver: receiver, state: state) }
                     Section {
                         Toggle(isOn: Binding(get: { state.follow }, set: { receiver.setFollowMouse($0) })) {
                             Label("Follow Mouse", systemImage: "cursorarrow.motionlines")
@@ -576,6 +586,310 @@ private struct SessionDisplays: View {
     private func select(_ id: String) {
         UISelectionFeedbackGenerator().selectionChanged()
         receiver.selectDisplayView(id)
+    }
+}
+
+/// One Mac window instead of a whole display (Remote Control desktop).
+/// The list is fetched when shown and on Refresh; picking a display above
+/// returns to the whole screen.
+struct SessionWindowPicker: View {
+    @ObservedObject var receiver: StreamReceiver
+    let state: DisplayViewState
+
+    var body: some View {
+        Section {
+            if let windows = receiver.macWindows?.windows {
+                if windows.isEmpty {
+                    Text("No windows are open on the Mac.").foregroundStyle(.secondary)
+                }
+                ForEach(windows) { window in
+                    let viewing = window.id == state.viewing
+                    Button { select(window.id) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(window.app.isEmpty ? "Window" : window.app)
+                                if !window.title.isEmpty, window.title != window.app {
+                                    Text(window.title).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            if viewing { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(viewing ? .isSelected : [])
+                }
+            } else {
+                HStack { ProgressView(); Text("Loading windows…").foregroundStyle(.secondary) }
+            }
+        } header: {
+            HStack {
+                Text("Window")
+                Spacer()
+                Button("Refresh") { receiver.requestWindowList() }.font(.footnote)
+            }
+        } footer: {
+            if let window = state.window, state.viewing == window.id {
+                Text("Showing only \(window.app.isEmpty ? "one window" : window.app). Touches reach that window only; pick a display to see everything again.")
+            } else {
+                Text("Show and control a single Mac window.")
+            }
+        }
+        .onAppear { receiver.requestWindowList() }
+    }
+
+    private func select(_ id: String) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        receiver.selectWindowView(id)
+    }
+}
+
+/// A quick route to the remote window chooser without opening session settings.
+struct MacWindowsButton: View {
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Label("Windows", systemImage: "rectangle.on.rectangle")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 13)
+                .frame(minHeight: 36)
+                .background(PhoneHomeStyle.card.opacity(0.94), in: Capsule())
+                .overlay(Capsule().strokeBorder(PhoneHomeStyle.buttonBorder, lineWidth: 1))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Choose a Mac window or display.")
+        .accessibilityIdentifier("session-windows")
+    }
+}
+
+struct MacWindowsPanel: View {
+    private enum SectionChoice: String, CaseIterable, Identifiable {
+        case windows = "Windows"
+        case apps = "Dock apps"
+        var id: Self { self }
+    }
+
+    private enum WindowListProgress: Equatable { case waiting, ready, timedOut }
+
+    @ObservedObject var receiver: StreamReceiver
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var section: SectionChoice = .windows
+    @State private var progress: WindowListProgress = .waiting
+    @State private var refreshAttempt = 0
+    @State private var search = ""
+    @State private var launchMessage: String?
+
+    var body: some View {
+        AdaptiveNavigation {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    if !receiver.macApps.isEmpty || section == .apps {
+                        Picker("Show", selection: $section) {
+                            ForEach(SectionChoice.allCases) { choice in
+                                Text(choice.rawValue).tag(choice)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    switch section {
+                    case .windows: windowChoices
+                    case .apps: appChoices
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: 960)
+                .frame(maxWidth: .infinity)
+            }
+            .background(PhoneHomeStyle.background.ignoresSafeArea())
+            .navigationTitle("Mac Windows")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task(id: refreshAttempt) {
+            progress = .waiting
+            receiver.requestWindowList(includePreviews: true)
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            if progress == .waiting { progress = .timedOut }
+        }
+        .onChange(of: receiver.macWindows?.seq) { sequence in
+            if sequence != nil { progress = .ready }
+        }
+        .onDisappear { receiver.discardWindowPreviews() }
+    }
+
+    @ViewBuilder private var windowChoices: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Open windows").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if let state = receiver.displayViewState, !state.displays.isEmpty {
+                    displayChoices(state)
+                }
+                if progress == .waiting {
+                    ProgressView().controlSize(.small).accessibilityLabel("Refreshing windows")
+                }
+                Button {
+                    refreshAttempt += 1
+                } label: {
+                    Label("Refresh windows", systemImage: "arrow.clockwise")
+                        .labelStyle(.iconOnly)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .disabled(progress == .waiting)
+            }
+
+            if let windows = receiver.macWindows?.windows, !windows.isEmpty {
+                let grid = GridItem(textSize.isAccessibilitySize ? .flexible() : .adaptive(minimum: 144, maximum: 264),
+                                    spacing: 12, alignment: .top)
+                LazyVGrid(columns: [grid], alignment: .leading, spacing: 12) {
+                    ForEach(windows) { window in
+                        windowTile(window, showing: receiver.displayViewState?.viewing == window.id)
+                    }
+                }
+                if progress == .timedOut { status("Couldn’t refresh. Showing the last window list.") }
+            } else if progress == .waiting {
+                status("Looking for windows on your Mac…")
+            } else if progress == .timedOut {
+                status("Couldn’t load windows. Try Refresh.")
+            } else {
+                status("No Mac windows are available to show.")
+            }
+        }
+    }
+
+    private func displayChoices(_ state: DisplayViewState) -> some View {
+        Menu {
+            ForEach(state.displays) { display in
+                Button {
+                    receiver.selectDisplayView(display.id)
+                    dismiss()
+                } label: {
+                    Label(display.name.isEmpty ? "Mac display" : display.name,
+                          systemImage: state.viewing == display.id ? "checkmark" : "display")
+                }
+            }
+        } label: {
+            Label("Whole displays", systemImage: "display")
+                .labelStyle(.iconOnly)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(state.switching)
+    }
+
+    private func windowTile(_ window: WindowViewDescriptor, showing: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let name = window.title.isEmpty ? (window.app.isEmpty ? "Mac window" : window.app) : window.title
+        return Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            receiver.selectWindowView(window.id)
+            dismiss()
+        } label: {
+            VStack(alignment: .leading, spacing: 9) {
+                ZStack {
+                    Rectangle().fill(PhoneHomeStyle.background)
+                    if let data = receiver.macWindowPreviews[window.id], let preview = UIImage(data: data) {
+                        Image(uiImage: preview).resizable().scaledToFit()
+                    } else {
+                        Image(systemName: "macwindow")
+                            .font(.title2.weight(.light))
+                            .foregroundStyle(PhoneHomeStyle.idleIcon)
+                    }
+                }
+                .aspectRatio(16.0 / 10, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+
+                HStack(alignment: .top, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+                        if !window.app.isEmpty && window.app != name {
+                            Text(window.app).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 2)
+                    if showing { selectionMark }
+                }
+            }
+            .padding(9)
+            .background(PhoneHomeStyle.card, in: shape)
+            .overlay(shape.strokeBorder(showing ? PhoneHomeStyle.primaryBorder : PhoneHomeStyle.border,
+                                        lineWidth: showing ? 2 : 1))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(showing ? .isSelected : [])
+        .disabled(receiver.displayViewState?.switching == true)
+    }
+
+    private var appChoices: some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let apps = receiver.macApps.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
+        return VStack(alignment: .leading, spacing: 9) {
+            TextField("Search Dock apps", text: $search)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(PhoneHomeStyle.card, in: RoundedRectangle(cornerRadius: 12))
+
+            if let launchMessage { status(launchMessage) }
+
+            if apps.isEmpty {
+                status(query.isEmpty ? "No Dock apps were offered by your Mac." : "No Dock apps match your search.")
+            }
+
+            ForEach(apps) { app in
+                Button {
+                    receiver.launchMacApp(app.id)
+                    launchMessage = "Requested to open \(app.name) on your Mac. Refresh Windows to find its window."
+                } label: {
+                    HStack(spacing: 12) {
+                        if let icon = app.icon, let image = UIImage(data: icon) {
+                            Image(uiImage: image).resizable().scaledToFit().frame(width: 28, height: 28)
+                                .accessibilityHidden(true)
+                        } else {
+                            Image(systemName: "app").frame(width: 28).accessibilityHidden(true)
+                        }
+                        Text(app.name)
+                        Spacer(minLength: 8)
+                        Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(PhoneHomeStyle.card, in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityHint("Open on your Mac.")
+            }
+        }
+    }
+
+    private var selectionMark: some View {
+        Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(PhoneHomeStyle.accent)
+            .accessibilityHidden(true)
+    }
+
+    private func status(_ message: String) -> some View {
+        Text(message).font(.subheadline).foregroundStyle(.secondary)
     }
 }
 
