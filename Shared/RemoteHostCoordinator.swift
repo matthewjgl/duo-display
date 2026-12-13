@@ -61,6 +61,8 @@ final class RemoteHostCoordinator {
         /// `widgetSnapshotV1`. nil when it isn't listening.
         var previewPort: (String) -> NWEndpoint.Port? = { _ in nil }
         var previewTimeout: TimeInterval = 15
+        /// This Mac's private LAN addresses, offered in probeOK.
+        var lanAddresses: () -> [String] = { [] }
     }
 
     private(set) var active: Active?
@@ -468,7 +470,8 @@ final class RemoteHostCoordinator {
                                   supportsSecondDisplay: kind == .probeOK ? true : nil,
                                   supportsTrackpad: kind == .probeOK ? true : nil,
                                   supportsPreview: kind == .probeOK ? true : nil, requiresTailscale: requiresTailscale,
-                                  macLocked: macLocked)
+                                  macLocked: macLocked, lanAddresses: kind == .probeOK ? deps.lanAddresses() : [],
+                                  lanPort: kind == .probeOK ? deps.previewPort(peer)?.rawValue : nil)
         guard let sealed = try? signal.seal(keys: keys, route: keys.phoneRoute) else { return }
         mailboxes[peer]?.send(to: keys.phoneRoute, sealed)
     }

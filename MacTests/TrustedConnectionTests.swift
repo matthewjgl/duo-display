@@ -305,6 +305,74 @@ final class TrustedConnectionTests: XCTestCase {
         XCTAssertEqual(reached, .hostPort(host: "127.0.0.1", port: pairPort))
     }
 
+    /// WIFI-01: retain the authenticated address across launches without Bonjour.
+    func testVerifiedWiFiAddressStaysAvailableAfterDiscoveryGoesQuiet() async throws {
+        let lanHosts = LocalPairingInvite.hosts(fromCandidates: RemoteAccessClient.localCandidates(port: 0, scope: .nearbyPairing))
+        guard let lan = lanHosts.first(where: { IPv4Address($0) != nil && LocalPairingInvite.addressRank($0) == 0 && !$0.hasPrefix("100.") })
+        else { throw XCTSkip("This Mac has no private IPv4 LAN address to dial") }
+        let key = SymmetricKey(size: .bits256)
+        let (macID, phoneID, pairPort) = try await pairWithFreePort()
+        let suites = (0..<3).map { "LearnedWiFiAddress-\($0)-\(UUID())" }
+        let (macPreferences, phonePreferences, strangerPreferences) = try (XCTUnwrap(UserDefaults(suiteName: suites[0])),
+                                                                          XCTUnwrap(UserDefaults(suiteName: suites[1])),
+                                                                          XCTUnwrap(UserDefaults(suiteName: suites[2])))
+        let mac = TrustedConnections(ownID: macID, lookup: { $0 == phoneID ? key : nil }, peers: { [phoneID] },
+                                     preferences: macPreferences, publishService: { _, _ in })
+        let phone = TrustedConnections(ownID: phoneID, lookup: { $0 == macID ? key : nil }, preferences: phonePreferences)
+        let wrongKey = SymmetricKey(size: .bits256)
+        let stranger = TrustedConnections(ownID: phoneID, lookup: { _ in wrongKey }, preferences: strangerPreferences)
+        defer {
+            mac.shutdown(); phone.shutdown(); stranger.shutdown()
+            suites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
+        }
+        mac.serve(name: "Learned address QA") { _, _, _ in "Unavailable" }
+        try await waitUntil { mac.listeningPort(for: phoneID) == pairPort }
+        XCTAssertEqual(mac.listeningPort(for: phoneID), pairPort)
+        // The address a Bonjour record resolved to during an earlier session.
+        let resolved = NWEndpoint.hostPort(host: .init(lan), port: pairPort)
+        func deadline() -> TimeInterval { ProcessInfo.processInfo.systemUptime + 3 }
+        XCTAssertEqual(phone.wifiControlEndpoints(for: macID), [], "No discovery and nothing saved at pairing")
+
+        let refused = await stranger.verifiedWiFiEndpoint(for: macID, candidates: [resolved], before: deadline())
+        XCTAssertNil(refused, "A different pairing key fails TLS")
+        XCTAssertEqual(stranger.wifiControlEndpoints(for: macID), [], "An unauthenticated connection teaches no address")
+
+        let verified = await phone.verifiedWiFiEndpoint(for: macID, candidates: [resolved], before: deadline())
+        XCTAssertEqual(verified?.candidate, resolved)
+        // Bonjour has gone quiet: nothing is discovered, yet the Mac stays reachable.
+        XCTAssertNil(phone.result(for: macID))
+        XCTAssertEqual(phone.wifiControlEndpoints(for: macID), [resolved])
+        let relaunched = TrustedConnections(ownID: phoneID, lookup: { $0 == macID ? key : nil },
+                                            peers: { [macID] }, preferences: phonePreferences, erase: { _ in })
+        defer { relaunched.shutdown() }
+        let again = await relaunched.verifiedSavedEndpoint(for: macID, before: deadline())
+        XCTAssertEqual(again, resolved)
+
+        // QR alternatives survive. The address that worked moves to the front once.
+        let alternatives = ["192.0.2.171", "198.51.100.7", "203.0.113.9"]
+        phone.rememberDirectHosts(alternatives + [lan], for: macID)
+        let reverified = await phone.verifiedWiFiEndpoint(for: macID, candidates: [resolved], before: deadline())
+        XCTAssertEqual(reverified?.candidate, resolved)
+        XCTAssertEqual(phonePreferences.stringArray(forKey: TrustedConnections.directHostsKey(macID)), [lan] + alternatives)
+        relaunched.revoke(macID)
+        XCTAssertTrue(relaunched.wifiControlEndpoints(for: macID).isEmpty)
+    }
+
+    func testOnlyRoutableLANAddressesAreLearned() {
+        func learned(_ host: NWEndpoint.Host) -> String? { TrustedConnections.learnableWiFiHost(.hostPort(host: host, port: 5000)) }
+        XCTAssertEqual(learned("192.168.1.20"), "192.168.1.20")
+        XCTAssertEqual(learned("10.0.0.5"), "10.0.0.5")
+        XCTAssertEqual(learned("fd12:3456:789a::1"), "fd12:3456:789a::1")
+        XCTAssertEqual(learned("2001:db8::7"), "2001:db8::7")
+        XCTAssertEqual(learned("::ffff:192.168.1.20"), "192.168.1.20")
+        for excluded: NWEndpoint.Host in ["127.0.0.1", "::1", "169.254.10.20", "fe80::1", "fe80::1%lo0", "2001:db8::7%lo0",
+                                          "100.64.0.1", "100.97.57.116", "100.127.255.254", "fd7a:115c:a1e0::1",
+                                          "0.0.0.0", "224.0.0.251", "relay.example.com"] {
+            XCTAssertNil(learned(excluded), "\(excluded)")
+        }
+        XCTAssertNil(TrustedConnections.learnableWiFiHost(.service(name: "Mac", type: "_duoconnect._tcp", domain: "local.", interface: nil)))
+    }
+
     /// Foreground returns, wake and path changes refresh the listeners. A refresh keeps
     /// a listener that still matches; a new key, new advertised state or removed pairing replaces it.
     func testRefreshKeepsAMatchingListenerAndItsRequestButReplacesChangedTrust() async throws {

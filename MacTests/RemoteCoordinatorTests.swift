@@ -179,7 +179,8 @@ final class RemoteCoordinatorTests: XCTestCase {
                           trackpadAvailability: (() -> String?)? = nil,
                           previewPort: @escaping (String) -> NWEndpoint.Port? = { _ in nil },
                           sendsWelcome: @escaping (Int) -> Bool = { _ in true },
-                          sendsVideo: @escaping (Int) -> Bool = { _ in true }) -> RemoteHostCoordinator {
+                          sendsVideo: @escaping (Int) -> Bool = { _ in true },
+                          lanAddresses: @escaping () -> [String] = { [] }) -> RemoteHostCoordinator {
         let list = peers ?? [(phoneID, pairKey)]
         let coordinator = RemoteHostCoordinator(.init(
             ownID: macID,
@@ -204,7 +205,7 @@ final class RemoteCoordinatorTests: XCTestCase {
             directWindow: 0.4, establishTimeout: 15, mailboxRetry: retry,
             mailboxRegistrationTimeout: registrationTimeout, mailboxHeartbeatInterval: heartbeatInterval,
             mailboxHeartbeatTimeout: heartbeatTimeout, trackpadAvailability: trackpadAvailability,
-            previewPort: previewPort))
+            previewPort: previewPort, lanAddresses: lanAddresses))
         cleanups.append { coordinator.shutdown(reason: "test end") }
         return coordinator
     }
@@ -218,6 +219,7 @@ final class RemoteCoordinatorTests: XCTestCase {
                            relayLegTimeout: TimeInterval = 30,
                            preferences: UserDefaults? = nil, wifiDiscoveryTimeout: TimeInterval = 5, connectTimeout: TimeInterval = 12,
                            browse: Bool = true,
+                           addressHints: (@MainActor (String, TimeInterval) async -> [String])? = nil,
                            restored: @escaping () -> Void = {}) throws -> (RemoteAccessClient, StreamReceiver, UserDefaults) {
         let defaults = try XCTUnwrap(preferences ?? UserDefaults(suiteName: "RemoteCoord-\(UUID().uuidString)"))
         let keys = macs ?? [macID: key ?? pairKey]
@@ -233,6 +235,7 @@ final class RemoteCoordinatorTests: XCTestCase {
         let client = RemoteAccessClient(.init(ownID: { phone }, key: { keys[$0] }, trusted: { trusted },
                                               restoreLocal: { r, t in restored(); r?.disconnectForUser(); t.recoverAfterEnvironmentChange() },
                                               connectTimeout: connectTimeout, reconnectTimeout: 2, wifiDiscoveryTimeout: wifiDiscoveryTimeout,
+                                              wifiAddressHints: addressHints ?? { _, _ in [] },
                                               noRouteRetries: 8, noRouteDelay: 0.4,
                                               candidates: candidates ?? { [noDirect] port in noDirect ? [] : RemoteAccessClient.localCandidates(port: port) },
                                               tailscaleCandidates: tailscaleCandidates ?? { RemoteAccessClient.localCandidates(port: $0, scope: .tailscale) },
@@ -955,6 +958,210 @@ final class RemoteCoordinatorTests: XCTestCase {
         XCTAssertNil(client.failedWiFiMacID)
     }
 
+    // MARK: Pairing advertisement as a Wi-Fi address hint
+
+    private func freePairPort() async throws -> NWEndpoint.Port {
+        for _ in 0..<20 {
+            let port = try XCTUnwrap(NWEndpoint.Port(rawValue: PairedTransport.directPort(macID, phoneID)))
+            if await TrustedConnections.portIsFree(port) { return port }
+            macID = UUID().uuidString
+        }
+        throw XCTSkip("No free pair port found")
+    }
+
+    private func privateLANAddress() throws -> String {
+        let hosts = LocalPairingInvite.hosts(fromCandidates: RemoteAccessClient.localCandidates(port: 0, scope: .nearbyPairing))
+        guard let lan = hosts.first(where: { IPv4Address($0) != nil && PairingDiscovery.isLANAddress($0) })
+        else { throw XCTSkip("This Mac has no private IPv4 LAN address to advertise") }
+        return lan
+    }
+
+    /// The Mac's pairing advertisement as the phone's Nearby Macs list sees it.
+    /// Any connection to the pairing listener is counted and refused.
+    private func visiblePairingService(named name: String) async throws -> (phone: PairingDiscovery, pairingConnections: () -> Int) {
+        var connections = 0
+        let advertiser = PairingDiscovery(watchesPath: false, makeExchange: { connection, name, initiator in
+            connections += 1
+            connection.cancel()
+            return PairingExchange(connection: connection, coordinator: .shared, ownID: UUID().uuidString, name: name, initiator: initiator)
+        })
+        let phone = PairingDiscovery(watchesPath: false)
+        cleanups.append { advertiser.stop(); phone.stop() }
+        advertiser.advertise(name: name, persistent: true)
+        phone.browse()
+        try await until { PairingDiscovery.visibleServiceName(forMacNamed: name, in: phone.macs.map(\.endpoint)) != nil }
+        return (phone, { connections })
+    }
+
+    func testWiFiFindsAPairedMacThroughItsVisiblePairingServiceWithoutConnectRecordsOrSavedAddresses() async throws {
+        let lan = try privateLANAddress()
+        let pairPort = try await freePairPort()
+        let mac = makeHost(hasRelay: false); mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac, publishService: { _, _ in })
+        try await until { host.listeningPort(for: self.phoneID) == pairPort }
+        // Longer than a Bonjour label, so the advertised name is truncated.
+        let macName = "QA \(macID.prefix(8)) JGL’s MacBook Pro with a very long device name for Bonjour"
+        XCTAssertGreaterThan(macName.utf8.count, 60)
+        let (nearby, pairingConnections) = try await visiblePairingService(named: macName)
+        let (client, receiver, defaults) = try makePhone(relay: false, browse: false, addressHints: {
+            await nearby.addressHints(forMacNamed: $0, before: $1)
+        })
+        let trusted = try XCTUnwrap(lastTrusted)
+        XCTAssertEqual(trusted.wifiControlEndpoints(for: macID), [], "No _duoconnect record and no saved address")
+
+        client.connect(macID: macID, name: macName, receiver: receiver, route: .wifi)
+        try await until { self.connected(client) || self.failure(client) != nil }
+        XCTAssertTrue(connected(client), "\(failure(client) ?? "Wi-Fi did not connect")\n\(client.wifiDiagnostic)")
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertEqual(mac.active?.path, .direct)
+        XCTAssertEqual(streams.count, 1)
+        XCTAssertTrue(client.wifiDiagnostic.contains("\(lan):\(pairPort.rawValue)"), client.wifiDiagnostic)
+        XCTAssertEqual(defaults.stringArray(forKey: TrustedConnections.directHostsKey(macID)), [lan],
+                       "The authenticated address is saved for the next connection")
+        XCTAssertEqual(pairingConnections(), 0, "The pairing listener is never contacted")
+    }
+
+    func testPairingServiceAddressWithTheWrongPairingKeyFailsClosed() async throws {
+        _ = try privateLANAddress()
+        let pairPort = try await freePairPort()
+        let mac = makeHost(hasRelay: false); mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac, publishService: { _, _ in })
+        try await until { host.listeningPort(for: self.phoneID) == pairPort }
+        let macName = "QA \(macID.prefix(8)) Wrong key Mac"
+        let (nearby, pairingConnections) = try await visiblePairingService(named: macName)
+        let (client, receiver, defaults) = try makePhone(key: SymmetricKey(size: .bits256), relay: false,
+                                                         wifiDiscoveryTimeout: 3, browse: false, addressHints: {
+            await nearby.addressHints(forMacNamed: $0, before: $1)
+        })
+
+        client.connect(macID: macID, name: macName, receiver: receiver, route: .wifi)
+        try await until(6) { self.failure(client) != nil }
+        XCTAssertEqual(wifiSupportCode(client), "WIFI-02", client.wifiDiagnostic)
+        XCTAssertFalse(receiver.connected)
+        XCTAssertTrue(streams.isEmpty)
+        XCTAssertNil(defaults.stringArray(forKey: TrustedConnections.directHostsKey(macID)),
+                     "An address that failed authentication is never saved")
+        XCTAssertEqual(pairingConnections(), 0)
+    }
+
+    // MARK: LAN addresses over Away from Home
+
+    func testProbeOKCarriesOnlyPrivateLANAddresses() throws {
+        let keys = RemoteAccess.Keys(pairingKey: pairKey)
+        let sent = RemoteSignal(kind: .probeOK, from: macID, to: phoneID, nonce: RemoteSignal.freshNonce(),
+                                timestamp: Date().timeIntervalSince1970, replyTo: RemoteSignal.freshNonce(),
+                                lanAddresses: ["192.168.1.101", "8.8.8.8", "100.101.102.103", "fe80::1%en0",
+                                               "fd12:3456::9", "192.168.1.101", "10.0.0.5"])
+        var replay = RemoteReplayGuard()
+        let opened = try RemoteSignal.open(sent.seal(keys: keys, route: keys.phoneRoute), keys: keys, route: keys.phoneRoute,
+                                           expectFrom: macID, expectTo: phoneID, replay: &replay)
+        XCTAssertEqual(opened.lanAddresses, ["192.168.1.101", "fd12:3456::9", "10.0.0.5"])
+        XCTAssertNil(opened.lanPort)
+        var withPort = sent; withPort.nonce = RemoteSignal.freshNonce(); withPort.lanPort = 53598
+        let reopened = try RemoteSignal.open(withPort.seal(keys: keys, route: keys.phoneRoute), keys: keys, route: keys.phoneRoute,
+                                             expectFrom: macID, expectTo: phoneID, replay: &replay)
+        XCTAssertEqual(reopened.lanPort, 53598)
+    }
+
+    func testWiFiTappedBeforeTheAvailabilityCheckAsksTheRelayForTheMacsAddress() async throws {
+        let lan = try privateLANAddress()
+        let pairPort = try await freePairPort()
+        let mac = makeHost(previewPort: { _ in pairPort }, lanAddresses: { [lan] }); mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac, publishService: { _, _ in })
+        try await until { host.listeningPort(for: self.phoneID) == pairPort }
+        let (client, receiver, _) = try makePhone(browse: false, addressHints: { _, _ in [] })
+        XCTAssertNil(client.relayLANAddresses[macID])
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until { self.connected(client) || self.failure(client) != nil }
+        XCTAssertTrue(connected(client), "\(failure(client) ?? "Wi-Fi did not connect")\n\(client.wifiDiagnostic)")
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertEqual(mac.active?.path, .direct)
+        XCTAssertEqual(client.relayLANAddresses[macID], [lan])
+        XCTAssertEqual(streams.count, 1)
+    }
+
+    func testWiFiUsesTheMacsAddressFromAwayFromHomeWithoutBonjourOrSavedAddresses() async throws {
+        let lan = try privateLANAddress()
+        let pairPort = try await freePairPort()
+        let mac = makeHost(lanAddresses: { [lan] }); mac.setEnabled(true)
+        let host = try makeTrustedLANHost(mac, publishService: { _, _ in })
+        try await until { host.listeningPort(for: self.phoneID) == pairPort }
+        let (client, receiver, defaults) = try makePhone(browse: false, addressHints: { _, _ in [] })
+        let trusted = try XCTUnwrap(lastTrusted)
+        XCTAssertEqual(trusted.wifiControlEndpoints(for: macID), [], "No _duoconnect record and no saved address")
+        client.refreshAvailability()
+        try await until { client.relayLANAddresses[self.macID] == [lan] }
+        XCTAssertTrue(streams.isEmpty, "checking availability never starts capture")
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until { self.connected(client) || self.failure(client) != nil }
+        XCTAssertTrue(connected(client), "\(failure(client) ?? "Wi-Fi did not connect")\n\(client.wifiDiagnostic)")
+        XCTAssertEqual(client.activeRoute, .wifi)
+        XCTAssertEqual(mac.active?.path, .direct)
+        XCTAssertTrue(client.wifiDiagnostic.contains("Addresses from Away from Home: \(lan):\(pairPort.rawValue)"), client.wifiDiagnostic)
+        XCTAssertEqual(defaults.stringArray(forKey: TrustedConnections.directHostsKey(macID)), [lan])
+    }
+
+    func testRelayedAddressThatDoesNotAuthenticateIsNeverSaved() async throws {
+        let lan = try privateLANAddress()
+        _ = try await freePairPort()
+        let mac = makeHost(lanAddresses: { [lan] }); mac.setEnabled(true)
+        let (client, receiver, defaults) = try makePhone(wifiDiscoveryTimeout: 3, browse: false, addressHints: { _, _ in [] })
+        client.refreshAvailability()
+        try await until { client.relayLANAddresses[self.macID] == [lan] }
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until(6) { self.failure(client) != nil }
+        XCTAssertEqual(wifiSupportCode(client), "WIFI-02", client.wifiDiagnostic)
+        XCTAssertFalse(receiver.connected)
+        XCTAssertTrue(streams.isEmpty)
+        XCTAssertNil(defaults.stringArray(forKey: TrustedConnections.directHostsKey(macID)),
+                     "An address that failed authentication is never saved")
+    }
+
+    func testCancelWhileResolvingThePairingServiceStartsNothing() async throws {
+        var asked: String?
+        var cancelled = false
+        let (client, receiver, _) = try makePhone(relay: false, browse: false, addressHints: { name, _ in
+            asked = name
+            do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { cancelled = true }
+            return ["127.0.0.1"]
+        })
+        client.connect(macID: macID, name: "Studio", receiver: receiver, route: .wifi)
+        try await until(3) { asked != nil }
+        XCTAssertEqual(asked, "Studio")
+        client.cancel()
+        try await until(2) { cancelled }
+        XCTAssertTrue(cancelled)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(client.phase, .idle)
+        XCTAssertTrue(streams.isEmpty)
+    }
+
+    func testPairingServiceHintsMatchOnlyThisMacAndKeepOnlyLANAddresses() {
+        let long = "QA JGL’s MacBook Pro with a very long device name for Bonjour"
+        let advertised = DeviceNameText.truncated(long, maxBytes: 60)
+        XCTAssertNotEqual(advertised, long)
+        func service(_ name: String, _ type: String = PairingDiscovery.service) -> NWEndpoint {
+            .service(name: name, type: type, domain: PairingDiscovery.domain, interface: nil)
+        }
+        XCTAssertEqual(PairingDiscovery.visibleServiceName(forMacNamed: long, in: [service("Other Mac"), service(advertised)]), advertised)
+        XCTAssertNil(PairingDiscovery.visibleServiceName(forMacNamed: long, in: [service(advertised, TrustedConnections.service)]))
+        XCTAssertNil(PairingDiscovery.visibleServiceName(forMacNamed: "JGL’s MacBook", in: [service("JGL’s MacBook Pro")]))
+        XCTAssertNil(PairingDiscovery.visibleServiceName(forMacNamed: "JGL’s MacBook Pro", in: [service("JGL’s MacBook Pro (2)")]))
+        XCTAssertEqual(PairingDiscovery.visibleServiceName(forMacNamed: "JGL’s MacBook Pro", in: [service("Karlitas's Mac"), service("jgl’s macbook pro")]), "jgl’s macbook pro")
+        XCTAssertEqual(PairingDiscovery.visibleServiceName(forMacNamed: "JGL’s MacBook Pro", in: [service("jgl's macbook pro")]), "jgl's macbook pro")
+        XCTAssertNil(PairingDiscovery.visibleServiceName(forMacNamed: "JGL’s MacBook Pro", in: [service("jgl’s macbook pro (2)")]))
+        XCTAssertNil(PairingDiscovery.visibleServiceName(forMacNamed: "JGL’s MacBook Pro", in: [service("jgl’s macbook pro", TrustedConnections.service)]))
+
+        let resolved = ["127.0.0.1", "0.0.0.0", "169.254.3.4", "224.0.0.251", "255.255.255.255", "100.101.102.103",
+                        "8.8.8.8", "172.32.0.1", "fe80::1%en0", "fe80::1", "::1", "ff02::fb", "2001:db8::1",
+                        "fd7a:115c:a1e0::1", "192.168.1.20", "192.168.1.20", "10.0.0.5", "172.16.4.4",
+                        "fd12:3456::9", "192.168.1.21"]
+        XCTAssertEqual(PairingDiscovery.addressHints(from: resolved), ["192.168.1.20", "10.0.0.5", "172.16.4.4", "fd12:3456::9"])
+    }
+
     func testExplicitAwayFromHomeDoesNotStartNearbyCaptureWithoutRelay() async throws {
         let mac = makeHost(hasRelay: false); mac.setEnabled(true)
         _ = try makeTrustedLANHost(mac)
@@ -1575,8 +1782,14 @@ final class RemoteCoordinatorTests: XCTestCase {
         availability = "The Mac is locked. Unlock it at the Mac, then try again."
         let (locked, r3, _) = try makePhone()
         locked.connect(macID: macID, name: "Studio", receiver: r3)
-        try await until { self.failure(locked) != nil }
-        XCTAssertEqual(failure(locked), availability); XCTAssertNil(host.active)
+        try await until { if case .macLocked = locked.phase { return true }; return false }
+        guard case .macLocked(let state) = locked.phase else { return XCTFail("Expected local unlock guidance") }
+        XCTAssertEqual(state.macID, macID)
+        XCTAssertFalse(state.interruptedActiveSession)
+        XCTAssertFalse(state.connectionApproved)
+        XCTAssertFalse(state.macUnlocked)
+        XCTAssertNil(host.active)
+        locked.cancel()
 
         availability = nil; allowed = false
         let (off, r4, _) = try makePhone()
@@ -2076,10 +2289,14 @@ final class RemoteCoordinatorTests: XCTestCase {
         let (client, receiver, _) = try makePhone()
         client.connect(macID: macID, name: "Studio", receiver: receiver)
         try await until { self.connected(client) }
-        // The Mac locks mid-session (also covers logout / revoked capture or control permission).
+        // A lock ends the stream and requires a new connection approval.
         availability = "The Mac is locked. Unlock it at the Mac, then try again."
-        try await until(6) { self.failure(client) != nil }
-        XCTAssertEqual(failure(client), availability, "phone learns the real reason at once")
+        try await until(6) { if case .macLocked = client.phase { return true }; return false }
+        guard case .macLocked(let state) = client.phase else { return XCTFail("Expected the Mac lock screen") }
+        XCTAssertEqual(state.macID, macID)
+        XCTAssertTrue(state.interruptedActiveSession)
+        XCTAssertFalse(state.connectionApproved)
+        XCTAssertFalse(state.macUnlocked)
         XCTAssertNil(host.active); XCTAssertEqual(host.liveResourceCount, 0)
         XCTAssertTrue(streams.last?.stopped == true, "stream (capture/input/curtain/keep-awake owner) stopped")
 

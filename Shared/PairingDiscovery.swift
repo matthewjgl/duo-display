@@ -8,8 +8,8 @@ import OSLog
 @MainActor
 final class PairingDiscovery: ObservableObject {
     static let shared = PairingDiscovery()
-    static let service = "_duopair._tcp"
-    static let domain = "local."
+    nonisolated static let service = "_duopair._tcp"
+    nonisolated static let domain = "local."
     @Published private(set) var macs: [NWBrowser.Result] = []
     @Published private(set) var status = ""
     @Published private(set) var browserState = "Not searching"
@@ -453,6 +453,59 @@ final class PairingDiscovery: ObservableObject {
         }
     }
 
+    /// LAN addresses of the visible pairing advertisement whose name matches
+    /// a paired Mac. Only mDNS records are read; the pairing port is never
+    /// contacted. The caller must authenticate any address before trusting it.
+    func addressHints(forMacNamed name: String, before deadline: TimeInterval) async -> [String] {
+        let timeout = min(1.5, deadline - ProcessInfo.processInfo.systemUptime)
+        guard timeout > 0.05, let visible = Self.visibleServiceName(forMacNamed: name, in: macs.map(\.endpoint)) else { return [] }
+        // mDNS folds ASCII case but not apostrophes, so the Mac's own spelling
+        // can resolve when a relayed copy of the name does not.
+        let advertised = DeviceNameText.truncated(name, maxBytes: 60)
+        let spellings = visible == advertised ? [advertised] : [advertised, visible]
+        for (index, spelling) in spellings.enumerated() {
+            let remaining = min(timeout, deadline - ProcessInfo.processInfo.systemUptime) / Double(spellings.count - index)
+            guard remaining > 0.05 else { break }
+            let hints = await PairingServiceResolver(name: spelling).resolve(timeout: remaining)
+            if !hints.isEmpty { return hints }
+        }
+        return []
+    }
+
+    /// The Mac advertises its name cut to fit a Bonjour label. mDNS names are
+    /// case-insensitive, and a router that relays Bonjour can lowercase them or
+    /// swap a curly apostrophe for a straight one, so compare a folded form.
+    nonisolated static func visibleServiceName(forMacNamed name: String, in endpoints: [NWEndpoint]) -> String? {
+        let advertised = bonjourFolded(DeviceNameText.truncated(name, maxBytes: 60))
+        for case .service(let service, let type, let domain, _) in endpoints
+            where bonjourFolded(service) == advertised && type == Self.service && (domain == Self.domain || domain == "local") {
+            return service
+        }
+        return nil
+    }
+
+    private nonisolated static func bonjourFolded(_ name: String) -> String {
+        name.replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .lowercased()
+    }
+
+    /// Private IPv4 and unique-local IPv6 only, capped like a QR invite.
+    nonisolated static func addressHints(from addresses: [String]) -> [String] {
+        var seen = Set<String>()
+        return Array(addresses.filter { isLANAddress($0) && seen.insert($0).inserted }.prefix(LocalPairingInvite.maxHosts))
+    }
+
+    nonisolated static func isLANAddress(_ address: String) -> Bool {
+        guard !address.contains("%"), !RemoteAccess.isTailscaleAddress(address) else { return false }
+        if let v4 = IPv4Address(address) {
+            let b = v4.rawValue
+            return b[0] == 10 || (b[0] == 172 && b[1] & 0xf0 == 16) || (b[0] == 192 && b[1] == 168)
+        }
+        guard let first = IPv6Address(address)?.rawValue.first else { return false }
+        return first & 0xfe == 0xfc
+    }
+
     func cancelPairing() {
         fallbackEndpoints = []; resetAddressAttempts(); pairedAction = nil; exchange?.cancel(); exchange = nil; isPairing = false
         status = "Pairing cancelled."; clearFailure()
@@ -473,5 +526,64 @@ final class PairingDiscovery: ObservableObject {
         exchange?.onFailure = nil; exchange?.onComplete = nil
         exchange?.cancel(); exchange = nil
         clearFailure(); status = "Pairing is closed."
+    }
+}
+
+/// Resolves one pairing advertisement to numeric LAN addresses, ending at the
+/// first usable answer, the timeout, or task cancellation.
+@MainActor
+private final class PairingServiceResolver: NSObject, NetServiceDelegate {
+    private let service: NetService
+    private var continuation: CheckedContinuation<[String], Never>?
+    private var deadline: Task<Void, Never>?
+
+    init(name: String) {
+        service = NetService(domain: PairingDiscovery.domain, type: PairingDiscovery.service + ".", name: name)
+    }
+
+    func resolve(timeout: TimeInterval) async -> [String] {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(returning: []); return }
+                self.continuation = continuation
+                service.delegate = self
+                service.schedule(in: .main, forMode: .common)
+                service.resolve(withTimeout: timeout)
+                deadline = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    self?.finish([])
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.finish([]) }
+        }
+    }
+
+    private func finish(_ hints: [String]) {
+        guard let continuation else { return }
+        self.continuation = nil
+        deadline?.cancel(); deadline = nil
+        service.delegate = nil
+        service.stop()
+        continuation.resume(returning: hints)
+    }
+
+    nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        let hints = PairingDiscovery.addressHints(from: (sender.addresses ?? []).compactMap(Self.numericHost))
+        guard !hints.isEmpty else { return }
+        MainActor.assumeIsolated { finish(hints) }
+    }
+
+    nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        MainActor.assumeIsolated { finish([]) }
+    }
+
+    nonisolated private static func numericHost(_ address: Data) -> String? {
+        address.withUnsafeBytes { raw -> String? in
+            guard let socket = raw.bindMemory(to: sockaddr.self).baseAddress else { return nil }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(socket, socklen_t(raw.count), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+            return String(cString: host)
+        }
     }
 }

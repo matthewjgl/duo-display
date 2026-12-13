@@ -985,17 +985,54 @@ final class TrustedConnections: ObservableObject {
         await verifiedWiFiEndpoint(for: peer, candidates: savedEndpoints(for: peer), before: deadline)?.candidate
     }
 
+    /// The winning authenticated address is saved, so the Mac stays reachable
+    /// after Bonjour goes quiet.
     func verifiedWiFiEndpoint(for peer: String, candidates: [NWEndpoint], before deadline: TimeInterval)
         async -> (candidate: NWEndpoint, resolved: NWEndpoint, streamOnControl: Bool)? {
-        await firstProbeReply(from: candidates) { endpoint in
+        typealias Winner = (candidate: NWEndpoint, resolved: NWEndpoint, streamOnControl: Bool, host: String?, key: SymmetricKey)
+        let winner: Winner? = await firstProbeReply(from: candidates) { endpoint in
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { return nil }
             return await self.withPairedControlConnection(to: endpoint, peer: peer, wifiOnly: true,
-                                                         timeout: min(3, remaining)) { connection, challenge, _ in
-                (endpoint, connection.currentPath?.remoteEndpoint ?? endpoint, challenge["wifiStreamOnControlV1"] as? Bool == true)
+                                                         timeout: min(3, remaining)) { connection, challenge, key -> Winner in
+                let path = connection.currentPath
+                let resolved = path?.remoteEndpoint ?? endpoint
+                let tunnelled = path.map { $0.usesInterfaceType(.other) || $0.usesInterfaceType(.cellular) } ?? true
+                return (candidate: endpoint, resolved: resolved, streamOnControl: challenge["wifiStreamOnControlV1"] as? Bool == true,
+                        host: tunnelled ? nil : Self.learnableWiFiHost(resolved), key: key)
             }
         }
+        guard let winner, !Task.isCancelled, let current = try? lookup(peer),
+              Self.sameKey(current, winner.key) else { return nil }
+        if let host = winner.host {
+            let saved = preferences.stringArray(forKey: Self.directHostsKey(peer)) ?? []
+            let hosts = Array(([host] + saved.filter { $0 != host }).prefix(LocalPairingInvite.maxHosts))
+            if saved != hosts { rememberDirectHosts(hosts, for: peer) }
+        }
+        return (winner.candidate, winner.resolved, winner.streamOnControl)
     }
+
+    /// A numeric LAN address worth dialing again. Loopback, link-local and
+    /// interface-scoped addresses identify this device only. Tailscale's ranges
+    /// belong to a VPN, and relay hosts are names, not numbers.
+    nonisolated static func learnableWiFiHost(_ endpoint: NWEndpoint) -> String? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        let address: String
+        switch host {
+        case .ipv4(let v4):
+            guard let bare = IPv4Address(v4.rawValue) else { return nil }
+            address = "\(bare)"
+        case .ipv6(let v6):
+            if let v4 = v6.asIPv4 { return learnableWiFiHost(.hostPort(host: .ipv4(v4), port: 1)) }
+            guard v6.interface == nil, let bare = IPv6Address(v6.rawValue) else { return nil }
+            address = "\(bare)"
+        default: return nil
+        }
+        guard !RemoteAccess.isTailscaleAddress(address),
+              let rank = LocalPairingInvite.addressRank(address), rank != 3 else { return nil }
+        return address
+    }
+
     private func tryPairedConnection() {
         guard connectIntent != nil, intentRetry == nil, let peer = awaitingPairedMac,
               let result = result(for:peer), !connecting, let receiver else { return }

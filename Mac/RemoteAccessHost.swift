@@ -82,7 +82,8 @@ final class RemoteAccessHost: ObservableObject {
             isSessionLocked: Self.isSessionLocked,
             startStream: { [weak self] request, events in self?.startSender(request, events) ?? .init(stop: {}) },
             trackpadAvailability: Self.trackpadAvailability,
-            previewPort: { TrustedConnections.shared.listeningPort(for: $0) }))
+            previewPort: { TrustedConnections.shared.listeningPort(for: $0) },
+            lanAddresses: { RemoteAccessClient.localLANAddresses() }))
         coordinator.onChange = { [weak self] in self?.syncFromCoordinator() }
         coordinator.setEnabled(enabled)
     }

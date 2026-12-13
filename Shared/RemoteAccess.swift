@@ -308,6 +308,11 @@ struct RemoteSignal: Equatable {
     var requiresTailscale = false
     /// declined / probeOK / USB probe: true when the paired Mac's user session is currently locked.
     var macLocked: Bool? = nil
+    /// probeOK: the Mac's private LAN addresses. The phone only tries them on
+    /// Wi-Fi with the paired TLS check, so Wi-Fi / LAN works without Bonjour.
+    var lanAddresses: [String] = []
+    /// probeOK: this phone's paired listener port on the Mac, when known.
+    var lanPort: UInt16? = nil
 
     enum Failure: Error, Equatable { case malformed, wrongKeyOrRoute, expired, replayed, wrongPeer }
 
@@ -322,6 +327,9 @@ struct RemoteSignal: Equatable {
         if let supportsPreview { object["snap"] = supportsPreview }
         if requiresTailscale { object["tailscale"] = true }
         if let macLocked { object["macLocked"] = macLocked }
+        let lan = PairingDiscovery.addressHints(from: lanAddresses)
+        if !lan.isEmpty { object["lan"] = lan }
+        if let lanPort, lanPort > 0 { object["lanPort"] = Int(lanPort) }
         let plain = try JSONSerialization.data(withJSONObject: object)
         let box = try ChaChaPoly.seal(plain, using: keys.signal, authenticating: Self.aad(route))
         return box.combined.base64EncodedString()
@@ -350,7 +358,9 @@ struct RemoteSignal: Equatable {
                             supportsSecondDisplay: o["e"] as? Bool, supportsTrackpad: o["pad"] as? Bool,
                             supportsPreview: o["snap"] as? Bool,
                             requiresTailscale: o["tailscale"] as? Bool == true,
-                            macLocked: o["macLocked"] as? Bool)
+                            macLocked: o["macLocked"] as? Bool,
+                            lanAddresses: PairingDiscovery.addressHints(from: (o["lan"] as? [String] ?? []).filter { $0.utf8.count <= 64 }),
+                            lanPort: (o["lanPort"] as? Int).flatMap { (1...65535).contains($0) ? UInt16($0) : nil })
     }
 
     static func aad(_ route: String) -> Data { Data("SideExtend signal v1\0".utf8) + Data(route.utf8) }

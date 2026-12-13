@@ -80,6 +80,10 @@ final class RemoteAccessClient: ObservableObject {
         var connectTimeout: TimeInterval = 45
         var reconnectTimeout: TimeInterval = RemoteAccess.reconnectTimeout
         var wifiDiscoveryTimeout: TimeInterval = 5
+        /// Unverified LAN addresses from the visible pairing advertisement for a Mac name.
+        var wifiAddressHints: @MainActor (String, TimeInterval) async -> [String] = {
+            await PairingDiscovery.shared.addressHints(forMacNamed: $0, before: $1)
+        }
         var noRouteRetries = 4
         var noRouteDelay: TimeInterval = 2
         /// Direct-path candidates offered to the Mac (tests can disable them).
@@ -125,6 +129,9 @@ final class RemoteAccessClient: ObservableObject {
     @Published private var cableStatus: [String: Availability] = [:]
     /// Whether each Mac's last relay probe said it answers `preview` requests.
     private(set) var relayPreviewSupport: [String: Bool] = [:]
+    /// LAN addresses each Mac sent over Away from Home. Unverified hints.
+    private(set) var relayLANAddresses: [String: [String]] = [:]
+    private var relayLANPorts: [String: UInt16] = [:]
     /// Macs with a relayed screen-preview request in flight. The request owns
     /// the phone's relay mailbox until it ends.
     private var relayedPreviews: Set<String> = []
@@ -226,6 +233,8 @@ final class RemoteAccessClient: ObservableObject {
         for id in Array(availabilityChecks.keys) where !remote.contains(id) { finishAvailabilityCheck(id) }
         availability = availability.filter { remote.contains($0.key) }
         relayLatencyMs = relayLatencyMs.filter { remote.contains($0.key) }
+        relayLANAddresses = relayLANAddresses.filter { remote.contains($0.key) }
+        relayLANPorts = relayLANPorts.filter { remote.contains($0.key) }
         for id in Array(localChecks.keys) where !nearby.contains(id) { localChecks.removeValue(forKey: id)?.cancel() }
         localAvailability = localAvailability.filter { nearby.contains($0.key) }
         localLatencyMs = localLatencyMs.filter { nearby.contains($0.key) }
@@ -390,7 +399,7 @@ final class RemoteAccessClient: ObservableObject {
         availabilityGeneration = UUID()
         localChecks.values.forEach { $0.cancel() }; localChecks = [:]
         for id in Array(availabilityChecks.keys) { finishAvailabilityCheck(id) }
-        if invalidate { availability = [:]; localAvailability = [:]; relayLatencyMs = [:]; localLatencyMs = [:]; macStatus = [:] }
+        if invalidate { availability = [:]; localAvailability = [:]; relayLatencyMs = [:]; localLatencyMs = [:]; macStatus = [:]; relayLANAddresses = [:]; relayLANPorts = [:] }
     }
 
     private func finishAvailabilityCheck(_ id: String) {
@@ -425,6 +434,7 @@ final class RemoteAccessClient: ObservableObject {
             switch response.kind {
             case .probeOK:
                 self.relayPreviewSupport[id] = response.supportsPreview == true
+                self.storeRelayLAN(response, for: id)
                 finish(response.reason.map(Availability.unavailable) ?? .online)
             case .declined: finish(.unavailable(response.reason ?? "Remote Control unavailable"))
             default: break
@@ -623,13 +633,43 @@ final class RemoteAccessClient: ObservableObject {
         let deadline = a.recoveryDeadline ?? ProcessInfo.processInfo.systemUptime + deps.wifiDiscoveryTimeout
         a.tasks.append(Task { [weak self, weak a] in
             guard let self, let a else { return }
+            // Starting this attempt cancels the availability check, and the
+            // Mac's address may have changed, so ask the Mac again over the relay.
+            let relayFetch = self.server(for: a.macID).map { server in
+                Task { [weak self] in
+                    let timeout = deadline - ProcessInfo.processInfo.systemUptime - 0.5
+                    guard let self, timeout > 0.5,
+                          let reply = await self.relayLANProbe(macID: a.macID, key: key, server: server, timeout: timeout),
+                          self.isCurrent(a) else { return }
+                    self.storeRelayLAN(reply, for: a.macID)
+                }
+            }
+            defer { relayFetch?.cancel() }
             var nextProbe: [NWEndpoint: TimeInterval] = [:]
             var restartedBrowse = false
+            var hints: [NWEndpoint] = []
+            var nextHintLookup: TimeInterval = 0
             while self.isCurrent(a), !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline {
+                var endpoints = trusted.wifiControlEndpoints(for: a.macID)
+                let fromHints = endpoints.isEmpty
+                if fromHints {
+                    if ProcessInfo.processInfo.systemUptime >= nextHintLookup {
+                        hints = await self.pairingServiceEndpoints(for: a, before: deadline)
+                        guard self.isCurrent(a), !Task.isCancelled else { return }
+                        nextHintLookup = ProcessInfo.processInfo.systemUptime + 1
+                    }
+                    endpoints = hints
+                }
+                let relayed = self.relayEndpoints(for: a).filter { !endpoints.contains($0) }
+                endpoints += relayed
                 let now = ProcessInfo.processInfo.systemUptime
-                let candidates = trusted.wifiControlEndpoints(for: a.macID).filter { (nextProbe[$0] ?? 0) <= now }
+                let candidates = endpoints.filter { (nextProbe[$0] ?? 0) <= now }
                 if !candidates.isEmpty {
-                    self.wifiDiagnostic = "Wi-Fi / LAN candidates: " + candidates.map(\.debugDescription).joined(separator: ", ")
+                    self.wifiDiagnostic = (fromHints ? "Wi-Fi / LAN pairing advertisement addresses: " : "Wi-Fi / LAN candidates: ")
+                        + candidates.map(\.debugDescription).joined(separator: ", ")
+                    if !relayed.isEmpty {
+                        self.wifiDiagnostic += "\nAddresses from Away from Home: " + relayed.map(\.debugDescription).joined(separator: ", ")
+                    }
                     let verified = await trusted.verifiedWiFiEndpoint(for: a.macID, candidates: candidates, before: deadline)
                     guard self.isCurrent(a), !Task.isCancelled else { return }
                     if let verified {
@@ -661,6 +701,76 @@ final class RemoteAccessClient: ObservableObject {
             self.fail(a.wakeNotice ? "Your Mac went to sleep. Wake and unlock it, then try again."
                       : trusted.discoveryFailure ?? message, wifiCode: code, offerRemote: !a.wakeNotice)
         })
+    }
+
+    /// Without a signed record or saved address, the Mac's visible pairing
+    /// advertisement can still say where it is. Its addresses get the pair
+    /// port and must pass the same TLS check as any other candidate.
+    private func pairingServiceEndpoints(for a: Attempt, before deadline: TimeInterval) async -> [NWEndpoint] {
+        guard let port = NWEndpoint.Port(rawValue: PairedTransport.directPort(ownID, a.macID)) else { return [] }
+        return await deps.wifiAddressHints(a.name, deadline).map { .hostPort(host: .init($0), port: port) }
+    }
+
+    /// The Mac's own LAN addresses, sent over Away from Home. They get the
+    /// pair port and must pass the same TLS check as any other candidate.
+    private func relayEndpoints(for a: Attempt) -> [NWEndpoint] {
+        guard let port = NWEndpoint.Port(rawValue: relayLANPorts[a.macID] ?? PairedTransport.directPort(ownID, a.macID)) else { return [] }
+        return (relayLANAddresses[a.macID] ?? []).map { .hostPort(host: .init($0), port: port) }
+    }
+
+    private func storeRelayLAN(_ reply: RemoteSignal, for macID: String) {
+        relayLANAddresses[macID] = reply.lanAddresses
+        relayLANPorts[macID] = reply.lanPort
+    }
+
+    /// One relay probe that asks the Mac for its LAN addresses. It starts
+    /// nothing on the Mac. nil when no probeOK arrives in time.
+    private func relayLANProbe(macID: String, key: SymmetricKey, server: RemoteAccess.Server,
+                               timeout: TimeInterval) async -> RemoteSignal? {
+        let keys = RemoteAccess.Keys(pairingKey: key)
+        let nonce = RemoteSignal.freshNonce(), me = ownID
+        let box = RemoteMailbox(server: server, route: keys.phoneRoute)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                var finished = false
+                var replay = RemoteReplayGuard()
+                var deadline: Task<Void, Never>?
+                @MainActor func finish(_ reply: RemoteSignal?) {
+                    guard !finished else { return }
+                    finished = true
+                    deadline?.cancel()
+                    box.cancel()
+                    continuation.resume(returning: reply)
+                }
+                box.onRegistered = {
+                    let probe = RemoteSignal(kind: .probe, from: me, to: macID, nonce: nonce, timestamp: Date().timeIntervalSince1970)
+                    if let sealed = try? probe.seal(keys: keys, route: keys.macRoute) { box.send(to: keys.macRoute, sealed) }
+                    else { finish(nil) }
+                }
+                box.onMessage = { payload in
+                    guard let reply = try? RemoteSignal.open(payload, keys: keys, route: keys.phoneRoute,
+                                                             expectFrom: macID, expectTo: me, replay: &replay),
+                          reply.replyTo == nonce else { return }
+                    finish(reply.kind == .probeOK ? reply : nil)
+                }
+                box.onNoRoute = { _ in finish(nil) }
+                box.onState = { state in
+                    switch state {
+                    case .failed, .cancelled: finish(nil)
+                    default: break
+                    }
+                }
+                // Not a child task: it still ends the wait if the box never reports cancellation.
+                deadline = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    finish(nil)
+                }
+                guard !Task.isCancelled else { finish(nil); return }
+                box.start()
+            }
+        } onCancel: {
+            Task { @MainActor in box.cancel() }
+        }
     }
 
     private func newAttempt(macID: String, name: String, key: SymmetricKey, mode: RemoteAccess.Mode = .desktop,
@@ -1495,6 +1605,16 @@ final class RemoteAccessClient: ObservableObject {
     }
 
     nonisolated static func localCandidates(port: UInt16, scope: CandidateScope = .remote) -> [String] {
+        candidates(from: interfaceAddresses(), port: port, scope: scope)
+    }
+
+    /// Private LAN addresses of this device's shared-segment interfaces.
+    nonisolated static func localLANAddresses() -> [String] {
+        PairingDiscovery.addressHints(from: interfaceAddresses()
+            .filter { $0.lan && !isVirtualizationInterface($0.interface) }.map(\.address))
+    }
+
+    nonisolated static func interfaceAddresses() -> [InterfaceAddress] {
         var addresses: [InterfaceAddress] = []
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return [] }
@@ -1511,7 +1631,7 @@ final class RemoteAccessClient: ObservableObject {
             addresses.append(.init(interface: String(cString: item.pointee.ifa_name), address: String(cString: host),
                                    lan: (flags & UInt32(IFF_BROADCAST)) != 0 && (flags & UInt32(IFF_POINTOPOINT)) == 0))
         }
-        return candidates(from: addresses, port: port, scope: scope)
+        return addresses
     }
 
     nonisolated static func candidates(from addresses: [InterfaceAddress], port: UInt16, scope: CandidateScope) -> [String] {
