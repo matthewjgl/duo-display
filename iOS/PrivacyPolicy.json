@@ -4,6 +4,10 @@
     "body": "SideExtend lets you view and control a Mac or use your iPhone or iPad as a second display. You can use it without a SideExtend account. The app has no ads or third-party advertising trackers."
   },
   {
+    "title": "Free time and purchases",
+    "body": "SideExtend saves the day and the amount of free session time used in this installation on your device. The timer does not send usage records to SideExtend. Apple processes purchases and handles billing. The app checks Apple’s signed transactions on your device to determine whether you have Unlimited access. SideExtend does not receive your payment card details."
+  },
+  {
     "title": "Finding and pairing a Mac",
     "body": "Local Network access lets devices advertise their names and connection details and find each other on your network. If you scan a pairing code, the camera reads it on your device. Compare the codes and approve only devices you trust. SideExtend saves device names, connection details and pairing credentials so you can reconnect. Credentials are stored in Keychain and may survive reinstalling the app. Forget the pairing on both devices to remove trust."
   },
@@ -25,6 +29,6 @@
   },
   {
     "title": "Help and deletion requests",
-    "body": "SideExtend keeps recent diagnostic information on your devices to troubleshoot connections. Review anything you share. GitHub support reports are public. Never post pairing codes, private screenshots, network addresses or unedited logs. For help removing local data or a public report, use SideExtend support and refer to the issue number without posting personal details."
+    "body": "SideExtend keeps recent connection diagnostics on your devices. For help with your data or to request deletion, email Contact@matthewjgl.com. Include only what we need to identify your request. We delete support emails and attachments within 90 days after resolving your request, unless we need to retain them by law. GitHub issues are public. Never share pairing codes, private screenshots, network addresses or unedited logs. To ask about a public report, email us its issue number."
   }
 ]

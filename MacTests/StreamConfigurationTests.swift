@@ -1,6 +1,46 @@
 import XCTest
 
 final class StreamConfigurationTests: XCTestCase {
+    func testDroppedFinalFrameHasBoundedRetriesAndNewCaptureSupersedesIt() {
+        var retry = FinalFrameRetry()
+        XCTAssertFalse(retry.retryDroppedOutput(for: retry.capture))
+        retry.captured()
+        let old = retry.capture
+        XCTAssertTrue(retry.retryDroppedOutput(for: old))
+        retry.captured()
+        XCTAssertFalse(retry.retryDroppedOutput(for: old))
+        let last = retry.capture
+        for _ in 0..<3 { XCTAssertTrue(retry.retryDroppedOutput(for: last)) }
+        XCTAssertFalse(retry.retryDroppedOutput(for: last))
+    }
+
+    func testDirectDesktopDetailUsesDeliveredPixelsAndOnlyRampsAfterHealthyFeedback() throws {
+        func stream(_ width: Int, _ height: Int, fps: Int = 60,
+                    quality: StreamQuality = .best, direct: Bool = true) throws -> VideoStreamConfiguration {
+            try VideoStreamConfiguration.make(
+                source: PixelSize(width: width, height: height), quality: quality, codec: "hevc",
+                receiverCapabilities: [VideoCapability(codec: "hevc", maxFrameRate: fps)],
+                requestedFramesPerSecond: 120, localDesktop: direct)
+        }
+        let phone = try stream(1320, 2868)
+        XCTAssertEqual(phone.bitrate, 30_000_000)
+        XCTAssertEqual(try stream(2868, 1320).bitrate, phone.bitrate)
+        XCTAssertEqual(try stream(1320, 2868, fps: 30).bitrate, 18_000_000)
+        XCTAssertEqual(try stream(1920, 1080).bitrate, 18_000_000)
+        XCTAssertEqual(try stream(1440, 1800).bitrate, 22_500_000)
+        XCTAssertEqual(try stream(2732, 2048, fps: 120).bitrate, phone.bitrate)
+        XCTAssertEqual(try stream(1320, 2868, direct: false).bitrate, 18_000_000)
+        XCTAssertEqual(try stream(2732, 2048, quality: .balanced).bitrate, 10_000_000)
+        XCTAssertEqual(try stream(2732, 2048, quality: .fast).bitrate, 6_000_000)
+        var rate = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+        XCTAssertEqual(rate.target(phone.bitrate), 18_000_000)
+        for t in 0...10 {
+            _ = rate.receiverFeedback(median: 55, p95: 90, base: phone.bitrate, now: Double(t))
+            _ = rate.recover(base: phone.bitrate, now: Double(t))
+        }
+        XCTAssertEqual(rate.target(phone.bitrate), phone.bitrate)
+    }
+
     func testFiveKBestUsesReceiverRasterAtSafeH264Rate() throws {
         let config = try VideoStreamConfiguration.make(
             source: PixelSize(width: 5120, height: 2880),
@@ -455,5 +495,41 @@ final class StreamConfigurationTests: XCTestCase {
         let fast = try VideoStreamConfiguration.make(source: panel, quality: .fast,
                                                      presentable: panel)
         XCTAssertEqual(fast.encodedSize, PixelSize(width: 1310, height: 602))
+    }
+
+    func testMakeForCanvasThreadsLocalDesktopBitrateScaling() throws {
+        let panel = PixelSize(width: 1320, height: 2868)
+        let caps = [VideoCapability(codec: "hevc", maxFrameRate: 60)]
+        let direct = try VideoStreamConfiguration.makeForCanvas(
+            panel, panel: panel, quality: .best, codec: "hevc",
+            receiverCapabilities: caps, requestedFramesPerSecond: 120, localDesktop: true)
+        let nonDirect = try VideoStreamConfiguration.makeForCanvas(
+            panel, panel: panel, quality: .best, codec: "hevc",
+            receiverCapabilities: caps, requestedFramesPerSecond: 120, localDesktop: false)
+        XCTAssertEqual(direct.bitrate, 30_000_000)
+        XCTAssertEqual(nonDirect.bitrate, 18_000_000)
+    }
+
+    func testDeliveredFrameRateReflectsSustainedDeliveryWithoutBurstSpikes() {
+        var meter = DeliveredFrameRate()
+        XCTAssertEqual(meter.rate(at: 10), 0)
+
+        // Steady 60 fps delivery for 1.5 s reports 60 fps.
+        for i in 0...90 {
+            meter.record(at: 10 + Double(i) / 60.0)
+        }
+        XCTAssertEqual(meter.rate(at: 11.5), 60)
+
+        // After a pause during a live session, a 5-frame TCP burst inside 40 ms
+        // reports the real 5 frames delivered in the last second, never a 120 fps spike.
+        for i in 0..<5 {
+            meter.record(at: 13.0 + Double(i) * 0.008)
+        }
+        XCTAssertEqual(meter.rate(at: 13.05), 5)
+
+        // Idle for > 1 s decays cleanly to 0, and reset clears state.
+        XCTAssertEqual(meter.rate(at: 14.5), 0)
+        meter.reset()
+        XCTAssertEqual(meter.rate(at: 15.0), 0)
     }
 }

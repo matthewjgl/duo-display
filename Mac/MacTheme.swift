@@ -20,6 +20,23 @@ enum MacTheme {
     static let destructive = Color(red: 1, green: 0.42, blue: 0.40)
 }
 
+enum MacAppVersion {
+    static var current: String { label(info: Bundle.main.infoDictionary) }
+
+    static func label(info: [String: Any]?) -> String {
+        let short = (info?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let build = (info?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch (short.isEmpty, build.isEmpty) {
+        case (false, false): return "\(short) (\(build))"
+        case (false, true): return short
+        case (true, false): return "Build \(build)"
+        case (true, true): return "Unknown"
+        }
+    }
+}
+
 extension View {
     /// A window or popover surface: navy, dark, palette text and buttons.
     func macSurface() -> some View {

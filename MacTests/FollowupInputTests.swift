@@ -61,6 +61,103 @@ final class RemoteBitrateRecoveryTests: XCTestCase {
         XCTAssertEqual(recovery.backpressure(base: 350_000, now: 10.2), 350_000)
         XCTAssertEqual(recovery.recover(base: 350_000, now: 14), 350_000)
     }
+
+    func testDirectRecoversThroughWiFiJitterAfterABriefStall() {
+        for tail in [140.0, 210, 249] {
+            var recovery = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+            stall(&recovery, base: 18_000_000)
+            XCTAssertEqual(play(&recovery, base: 18_000_000, seconds: 3...15, p95: tail),
+                           [4500, 4500, 4500, 9000, 9000, 9000] + Array(repeating: 18000, count: 7), "p95 \(tail)")
+        }
+    }
+
+    func testRelayStillNeedsClearTailsToRecover() {
+        var recovery = RemoteBitrateRecovery(needsReceiverFeedback: true)
+        XCTAssertEqual(play(&recovery, base: 18_000_000, seconds: 0...20, p95: 210), Array(repeating: 4500, count: 21))
+        XCTAssertEqual(play(&recovery, base: 18_000_000, seconds: 21...24, p95: 150), [4500, 4500, 4500, 9000])
+    }
+
+    func testDirectRecoveryNeedsFreshSafeReports() {
+        let cap = 18_000_000
+        var recovery = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+        stall(&recovery, base: cap)
+        XCTAssertEqual(play(&recovery, base: cap, seconds: 3...8, p95: 250), Array(repeating: 4500, count: 6), "Tail at the congestion line")
+        XCTAssertEqual(play(&recovery, base: cap, seconds: 9...14, median: 121, p95: 150), Array(repeating: 4500, count: 6), "Slow median")
+        XCTAssertEqual(play(&recovery, base: cap, seconds: 15...16, p95: 210), [4500, 4500])
+        XCTAssertNil(recovery.recover(base: cap, now: 18.6), "Silence is not recovery")
+        XCTAssertEqual(play(&recovery, base: cap, seconds: 19...22, p95: 210), [4500, 4500, 4500, 9000], "A gap restarts the streak")
+        XCTAssertNil(recovery.recover(base: cap, now: 25), "Each increase needs a report after the last one")
+        XCTAssertEqual(play(&recovery, base: cap, seconds: 26...29, p95: 210), [9000, 9000, 9000, 18000])
+    }
+
+    func testHigherDirectCeilingStartsAtTodaysRateAndBoostsOnlyOnSustainedClearReports() {
+        for (base, boosted) in [(24_000_000, 24_000), (30_000_000, 30_000), (40_000_000, 30_000)] {
+            var recovery = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+            XCTAssertEqual(recovery.target(base), 18_000_000)
+            XCTAssertNil(recovery.recover(base: base, now: 20), "No boost on silence")
+            XCTAssertEqual(play(&recovery, base: base, seconds: 21...40, p95: 210), Array(repeating: 18000, count: 20), "No boost on jitter")
+            XCTAssertEqual(play(&recovery, base: base, seconds: 41...50, median: 120, p95: 201), Array(repeating: 18000, count: 10))
+            XCTAssertEqual(play(&recovery, base: base, seconds: 51...55, p95: 200), Array(repeating: 18000, count: 5))
+            XCTAssertNil(recovery.recover(base: base, now: 58), "Stale clear reports do not boost")
+            XCTAssertEqual(play(&recovery, base: base, seconds: 59...65, p95: 200), Array(repeating: 18000, count: 6) + [boosted])
+            XCTAssertEqual(RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true).target(base), 18_000_000, "Encoder reset")
+        }
+    }
+
+    func testExtraDetailNeedsTailMeasurementsAndStopsWhenMedianDelayClimbs() {
+        let base = 30_000_000
+        var recovery = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+        for second in 0...12 {
+            let now = Double(second)
+            XCTAssertNil(recovery.receiverFeedback(median: 80, p95: nil, base: base, now: now))
+            XCTAssertNil(recovery.recover(base: base, now: now))
+        }
+        XCTAssertEqual(play(&recovery, base: base, seconds: 13...19, p95: 100).last, 30_000)
+        XCTAssertEqual(recovery.receiverFeedback(median: 155, p95: 220, base: base, now: 20), 18_000_000)
+        XCTAssertEqual(recovery.receiverFeedback(median: 300, p95: 350, base: base, now: 21), 9_000_000)
+    }
+
+    func testCongestionWhileBoostedShedsTheBoostAndTakesANormalStep() {
+        let base = 30_000_000
+        var recovery = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+        XCTAssertEqual(play(&recovery, base: base, seconds: 0...6, p95: 150).last, 30_000)
+        XCTAssertEqual(recovery.receiverFeedback(median: 350, p95: 450, base: base, now: 7), 9_000_000)
+        XCTAssertEqual(play(&recovery, base: base, seconds: 8...24, p95: 150),
+                       [9000, 9000, 9000] + Array(repeating: 18000, count: 12) + [30000, 30000],
+                       "Back to the normal rate, then a longer clear period before boosting again")
+
+        var queued = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+        XCTAssertEqual(play(&queued, base: base, seconds: 0...6, p95: 150).last, 30_000)
+        XCTAssertNil(queued.backpressure(base: base, now: 7))
+        XCTAssertEqual(queued.backpressure(base: base, now: 7.2), 9_000_000)
+    }
+
+    func testDirectRatesAtOrBelowTodaysCeilingNeverExceedTheirBase() {
+        for cap in [350_000, 10_000_000, 18_000_000] {
+            var recovery = RemoteBitrateRecovery(needsReceiverFeedback: true, localDesktop: true)
+            let kbps = cap / 1000
+            XCTAssertEqual(play(&recovery, base: cap, seconds: 0...30, p95: 150), Array(repeating: kbps, count: 31))
+            XCTAssertEqual(recovery.receiverFeedback(median: 350, p95: 450, base: cap, now: 31), min(cap, max(500_000, cap / 2)))
+            XCTAssertEqual(play(&recovery, base: cap, seconds: 32...60, p95: 150).last, kbps)
+        }
+    }
+
+    private func stall(_ recovery: inout RemoteBitrateRecovery, base: Int) {
+        XCTAssertNil(recovery.receiverFeedback(median: 69, p95: 105, base: base, now: 0))
+        XCTAssertEqual(recovery.receiverFeedback(median: 350, p95: 350, base: base, now: 1), 9_000_000)
+        XCTAssertEqual(recovery.receiverFeedback(median: 350, p95: 350, base: base, now: 2), 4_500_000)
+    }
+
+    /// One receiver report a second, each followed by a frame's recovery check.
+    private func play(_ recovery: inout RemoteBitrateRecovery, base: Int, seconds: ClosedRange<Int>,
+                      median: Double = 85, p95: Double) -> [Int] {
+        seconds.map { second in
+            let now = Double(second)
+            XCTAssertNil(recovery.receiverFeedback(median: median, p95: p95, base: base, now: now))
+            _ = recovery.recover(base: base, now: now)
+            return recovery.target(base) / 1000
+        }
+    }
 }
 
 final class TrackpadSpeedTests: XCTestCase {

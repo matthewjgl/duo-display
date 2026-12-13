@@ -196,6 +196,46 @@ import SwiftUI
         }
     }
 
+    func testTabletGridFitsBesideEitherDockedHandle() {
+        for (width, height) in [(600, 840), (744, 1133), (1032, 1376), (1133, 744), (1376, 1032)] {
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            for x in [CGFloat(16), bounds.maxX - 64] {
+                let handle = CGRect(x: x, y: bounds.midY - 24, width: 48, height: 48)
+                for largeType in [false, true] {
+                    let panel = SessionPanelMetrics(size: bounds.size, frame: bounds, avoiding: handle,
+                                                    accessible: largeType, card: true)
+                    let half = panel.contentWidth / 2 + SessionPanelLayout.cardPadding
+                    let clearance = bounds.midX - half
+                    XCTAssertGreaterThanOrEqual(clearance, 64 + SessionPanelLayout.bubbleGap)
+                    XCTAssertGreaterThanOrEqual(panel.cell, SessionPanelLayout.button)
+                    XCTAssertEqual(panel.insets.leading, panel.insets.trailing)
+                    if largeType { XCTAssertFalse(panel.sideHeader) }
+                }
+            }
+        }
+    }
+
+    func testTabletDragIntoViewKeepsTheOtherGroupsOnTheirRows() {
+        let snapshot = SessionPanelSnapshot(everything)
+        for size in [CGSize(width: 744, height: 1133), CGSize(width: 1032, height: 1376)] {
+            let panel = SessionPanelMetrics(size: size, frame: CGRect(origin: .zero, size: size),
+                                            avoiding: nil, accessible: false, card: true)
+            func slots(_ arrangement: SessionPanelArrangement) -> [SessionControl: CGRect] {
+                let lines = SessionPanelLayout.lines(snapshot, arrangement: arrangement, columns: panel.columns)
+                return SessionPanelLayout.place(lines, cell: panel.cell, header: { _ in 14 },
+                                                height: { _ in 86 }).controls
+            }
+            let before = slots(.standard)
+            var order = SessionPanelArrangement.standard
+            order.move(.disconnect, onto: .stats)
+            let after = slots(order)
+            XCTAssertNotNil(before[.stats])
+            XCTAssertEqual(after[.disconnect], before[.stats])
+            XCTAssertEqual(after[.keyboard], before[.disconnect])
+            XCTAssertEqual(after[.settings], before[.settings])
+        }
+    }
+
     // MARK: - Arrangement
 
     private let standardOrder: [SessionControl.Group: [SessionControl]] = [

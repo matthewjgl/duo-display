@@ -48,8 +48,10 @@ enum RemoteCableControl {
               let challenge = (greeting["challenge"] as? String).flatMap({ Data(base64Encoded: $0) }),
               challenge.count == 16 else { return nil }
         let keys = keys(key)
+        let unavailable = availability(peer)
         let status = RemoteSignal(kind: .probe, from: mac, to: peer, nonce: RemoteSignal.freshNonce(),
-                                  timestamp: Date().timeIntervalSince1970, reason: availability(peer), replyTo: challenge)
+                                  timestamp: Date().timeIntervalSince1970, reason: unavailable, replyTo: challenge,
+                                  macLocked: unavailable == RemoteAccess.macLockedReason ? true : nil)
         try await TrustedConnections.send(["proof": status.seal(keys: keys, route: keys.phoneRoute)], on: connection)
         let proof = try await TrustedConnections.read(connection)
         var replay = RemoteReplayGuard()
@@ -79,6 +81,8 @@ enum RemoteAccess {
     static let macEnabledKey = "duo.remote.macEnabled.v1"
     static let requireTailscaleKey = "sideextend.remote.requireTailscale.v1"
     static let tailscalePostQuantumMinimumVersion = "1.106.3"
+    /// Structured human-readable reason paired with `macLocked = true` on the wire.
+    static let macLockedReason = "The Mac is locked. Unlock it at the Mac, then try again."
 
     static func isTailscaleAddress(_ address: String) -> Bool {
         guard !address.contains("%") else { return false }
@@ -152,6 +156,14 @@ enum RemoteAccess {
         // Reach the peer over AWDL when the access point isolates clients, as
         // PairedTransport does. TLS-PSK still admits only the paired device.
         parameters.includePeerToPeer = true
+        return parameters
+    }
+
+    static func lowLatencyTCPParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        parameters.serviceClass = .interactiveVideo
         return parameters
     }
 
@@ -294,6 +306,8 @@ struct RemoteSignal: Equatable {
     /// probeOK: the Mac answers `preview` requests.
     var supportsPreview: Bool? = nil
     var requiresTailscale = false
+    /// declined / probeOK / USB probe: true when the paired Mac's user session is currently locked.
+    var macLocked: Bool? = nil
 
     enum Failure: Error, Equatable { case malformed, wrongKeyOrRoute, expired, replayed, wrongPeer }
 
@@ -307,6 +321,7 @@ struct RemoteSignal: Equatable {
         if let supportsTrackpad { object["pad"] = supportsTrackpad }
         if let supportsPreview { object["snap"] = supportsPreview }
         if requiresTailscale { object["tailscale"] = true }
+        if let macLocked { object["macLocked"] = macLocked }
         let plain = try JSONSerialization.data(withJSONObject: object)
         let box = try ChaChaPoly.seal(plain, using: keys.signal, authenticating: Self.aad(route))
         return box.combined.base64EncodedString()
@@ -334,7 +349,8 @@ struct RemoteSignal: Equatable {
                             candidates: Array(candidates), reason: o["r"] as? String, replyTo: replyTo,
                             supportsSecondDisplay: o["e"] as? Bool, supportsTrackpad: o["pad"] as? Bool,
                             supportsPreview: o["snap"] as? Bool,
-                            requiresTailscale: o["tailscale"] as? Bool == true)
+                            requiresTailscale: o["tailscale"] as? Bool == true,
+                            macLocked: o["macLocked"] as? Bool)
     }
 
     static func aad(_ route: String) -> Data { Data("SideExtend signal v1\0".utf8) + Data(route.utf8) }
@@ -763,7 +779,7 @@ final class RemoteSplice: @unchecked Sendable {
 final class RemoteLoopbackPort {
     let listener: NWListener
     init(onConnection: @escaping (NWConnection) -> Void, onReady: @escaping (NWEndpoint.Port) -> Void) throws {
-        let params = NWParameters.tcp
+        let params = RemoteAccess.lowLatencyTCPParameters()
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         params.acceptLocalOnly = true
         listener = try NWListener(using: params)

@@ -39,7 +39,10 @@ struct DuoDisplayPhoneApp: App {
     var body: some Scene {
         WindowGroup {
             #if DEBUG
-            if let scene = UserDefaults.standard.string(forKey:"DuoUIPreviewScene") {
+            if Bundle.allBundles.contains(where: { $0.bundleIdentifier == "com.matthewjgl.duodisplay.ios.purchasetests" }) {
+                // The StoreKit tests need a host window but no discovery or live session.
+                Color.clear
+            } else if let scene = UserDefaults.standard.string(forKey:"DuoUIPreviewScene") {
                 PhoneUIPreviewHost(scene:scene)
             } else { ReceiverScreen() }
             #else
@@ -71,6 +74,7 @@ struct ReceiverScreen: View {
     @AppStorage(ReceiverOrientation.defaultsKey) private var savedOrientation = ReceiverOrientation.automatic.rawValue
     @StateObject private var versionGate = VersionGate()
     @State private var showSettings = false
+    @State private var showPlans = false
     @State private var showSessionControls = false
     @State private var showMacWindows = false
     /// The stream ignores touches until turned off. Ends with the session.
@@ -106,6 +110,63 @@ struct ReceiverScreen: View {
     @State private var widgetPreviewSession: String?
     @State private var widgetSnapshotURL: URL?
     @State private var widgetSnapshotMessage: String?
+    #if DEBUG
+    @State private var previewLockedMacState: LockedMacSessionState? = Self.initialPreviewLockedMacState()
+    private static func initialPreviewLockedMacState() -> LockedMacSessionState? {
+        guard let mode = UserDefaults.standard.string(forKey: "DuoUIPreviewLockedMac"), !mode.isEmpty else { return nil }
+        return LockedMacSessionState(
+            macID: "preview-mac", name: "Matthew’s MacBook Pro",
+            mode: .desktop, route: .wifi, fallbackRoutes: nil,
+            interruptedActiveSession: mode == "interrupted",
+            connectionApproved: false,
+            macUnlocked: mode == "unlocked"
+        )
+    }
+    private var previewLockedMacCapability: BiometricCapability? {
+        guard let mode = UserDefaults.standard.string(forKey: "DuoUIPreviewLockedMac"), !mode.isEmpty else { return nil }
+        switch mode {
+        case "touchID": return .touchID
+        case "unavailable": return .unavailable(reason: "Face ID or Touch ID isn’t set up on this device.")
+        default: return .faceID
+        }
+    }
+    #endif
+
+    private var lockedMacState: LockedMacSessionState? {
+        #if DEBUG
+        if let preview = previewLockedMacState { return preview }
+        #endif
+        if case .macLocked(let state) = remoteClient.phase { return state }
+        return nil
+    }
+
+    private func approveLockedMac() async {
+        #if DEBUG
+        if var preview = previewLockedMacState {
+            let mode = UserDefaults.standard.string(forKey: "DuoUIPreviewLockedMac")
+            if mode == "cancel" {
+                preview.approvalNotice = "Face ID was canceled. SideExtend stays paused until you approve."
+                previewLockedMacState = preview
+                return
+            }
+            preview.connectionApproved = true
+            preview.approvalNotice = nil
+            previewLockedMacState = preview
+            return
+        }
+        #endif
+        await remoteClient.approveLockedMacConnection()
+    }
+
+    private func cancelLockedMac() {
+        #if DEBUG
+        if previewLockedMacState != nil {
+            previewLockedMacState = nil
+            return
+        }
+        #endif
+        remoteClient.cancel()
+    }
 
     /// The Mac whose Control Desktop screen the widgets may keep right now.
     private var widgetPreviewMac: String? { showScreenInWidgets ? model.desktopSessionMac : nil }
@@ -187,12 +248,13 @@ struct ReceiverScreen: View {
                 .onAppear { model.receiver.inputFeedback = { feedback in DispatchQueue.main.async { PhoneHaptics.emit(feedback) } } }
                 .onChange(of: matchMacResolution) { model.receiver.setRemoteDisplayMatching($0) }
                 .navigationBarTitleDisplayMode(.inline)
-                .hideReceiverNavigation(immersive: isStreaming || remoteEntry != nil || trackpadMacName != nil)
+                .hideReceiverNavigation(immersive: isStreaming || remoteEntry != nil || trackpadMacName != nil || lockedMacState != nil)
                 .overlay(alignment: .topLeading) {
                     if showsMacWindowsButton && !showMacWindows && model.receiver.keyboardError == nil {
+                        let pad = UIDevice.current.userInterfaceIdiom == .pad
                         MacWindowsButton(open: openMacWindows)
-                            .padding(.leading, 14)
-                            .padding(.top, 8)
+                            .padding(.leading, pad ? 24 : 14)
+                            .padding(.top, pad ? 16 : 8)
                     }
                 }
                 .overlay {
@@ -288,6 +350,7 @@ struct ReceiverScreen: View {
         scenePhase == .active && !showSettings && !showSessionControls && !showMacWindows && !showPairingApproval && !viewOnly
             && model.receiver.displayViewState?.windowUnavailable != true
             && !model.receiver.link.phase.isInTransition && remoteEntry == nil && revealingRemoteAttempt == nil
+            && lockedMacState == nil
     }
     private var videoLayer: some View {
         VideoLayerView(displayLayer: model.receiver.displayLayer,
@@ -310,7 +373,16 @@ struct ReceiverScreen: View {
             let animatePreview = entry != nil && !reduceMotion && !showsControlDeck
             ZStack {
                 if entry != nil || revealingRemoteAttempt != nil { RemoteConnectionBackground() }
-                if let trackpadMacName {
+                if let locked = lockedMacState {
+                    #if DEBUG
+                    let cap = previewLockedMacCapability ?? remoteClient.biometricCapability
+                    #else
+                    let cap = remoteClient.biometricCapability
+                    #endif
+                    LockedMacView(state: locked, capability: cap, compact: geometry.size.height < 360,
+                                  approve: { await approveLockedMac() },
+                                  cancel: { cancelLockedMac() })
+                } else if let trackpadMacName {
                     TrackpadWorkspace(name: trackpadMacName, receiver: model.receiver,
                                       inputEnabled: scenePhase == .active && !showSettings && !showPairingApproval,
                                       route: remoteClient.activeRoute) {
@@ -418,7 +490,7 @@ struct ReceiverScreen: View {
                 } else if entry == nil {
                     IdleView(receiver: model.receiver,
                              refreshScreenPreview: model.refreshScreenPreview(for:),
-                             acceptsQuickConnect: !showSettings && !showOnboarding && !showPairingApproval && pairingEntryMode == nil
+                             acceptsQuickConnect: !showSettings && !showPlans && !showOnboarding && !showPairingApproval && pairingEntryMode == nil
                                  && requiredUpdate == nil && recommendedUpdate == nil,
                              pairingEntryMode: $pairingEntryMode,
                              openSettings: { showSettings = true })
@@ -472,6 +544,22 @@ struct ReceiverScreen: View {
             .accessibilityHidden(true)
         }
         .ignoresSafeArea(.container, edges: isStreaming ? .all : [])
+        .overlay(alignment: .top) {
+            if isStreaming || trackpadMacName != nil {
+                FreeTimeWarning()
+            }
+        }
+        .onReceive(SessionAccess.shared.showPlans) {
+            showSessionControls = false
+            showMacWindows = false
+            showPlans = true
+        }
+        .sheet(isPresented: Binding(get: {
+            showPlans && !showSettings && !showMacWindows && !showPairingApproval && !showOnboarding
+                && !showSendToMac && pairingEntryMode == nil && requiredUpdate == nil
+        }, set: { showPlans = $0 })) {
+            UnlimitedPlansView()
+        }
         .fullScreenCover(isPresented: $showSettings, onDismiss: {
             if pairingApproval.prompt != nil { openKeyboardAfterSettings = false;showPairingApproval = true;return }
             guard openKeyboardAfterSettings else { return }
@@ -617,6 +705,7 @@ struct ReceiverScreen: View {
             if shown { showSessionControls = false; model.receiver.hidePhoneKeyboard(); model.receiver.resetInputs() }
         }
         .onChange(of: scenePhase) { phase in
+            SessionAccess.shared.foreground(phase == .active)
             Log.info("scenePhase -> \(String(describing: phase))")
             switch phase {
             case .active:
@@ -666,6 +755,7 @@ struct ReceiverScreen: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            SessionAccess.shared.foreground(scenePhase == .active)
             model.start()
             // Show the first-run hint unless the device has connected before
             // or the user already dismissed it.
@@ -1362,11 +1452,23 @@ struct SettingsView: View {
         AdaptiveNavigation {
             // One native scrolling surface in every size class. Two Forms
             // side by side created independently sized/scrolling panels.
-            Form { sessionSection;inputSection;HardwareInputSettingsSection(receiver:receiver);keyboardSection;displaySection;homeSection;shortcutsSection;widgetsSection;helpSection }
+            Form {
+                Section { PlanSettingsButton() }
+                sessionSection
+                inputSection
+                HardwareInputSettingsSection(receiver: receiver)
+                keyboardSection
+                displaySection
+                homeSection
+                shortcutsSection
+                widgetsSection
+                helpSection
+            }
             .navigationTitle(receiver.connected ? "Session controls" : "Settings")
             .navigationBarTitleDisplayMode(.inline).tint(DuoPhoneTheme.accent)
             .modifier(PhoneSettingsChrome())
             .modifier(SessionSideRail(done:{dismiss()},disconnect:{confirmingDisconnect = true},canDisconnect:!editingDeviceName && (receiver.connected || receiver.link.phase.isInTransition),disconnecting:disconnecting))
+            .modifier(PadSettingsWidth())
             .toolbar {
                 ToolbarItemGroup(placement:.keyboard) {
                     Spacer()
@@ -1586,8 +1688,18 @@ private struct SessionSideRail:ViewModifier {
                     }.buttonStyle(.plain).disabled(disconnecting)
                         .accessibilityLabel("Disconnect").accessibilityHint("Ask to end this display session")
                 }
-            }.padding(.horizontal,12).frame(maxHeight:.infinity)
+            }.padding(.horizontal,UIDevice.current.userInterfaceIdiom == .pad ? 24 : 12).frame(maxHeight:.infinity)
         }.trailingRailSafeArea()
+    }
+}
+
+/// A full-screen iPad Form keeps a readable column instead of spanning the glass.
+private struct PadSettingsWidth:ViewModifier {
+    @ViewBuilder func body(content:Content)->some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            content.frame(maxWidth:816).frame(maxWidth:.infinity)
+                .background(Color(uiColor:.systemGroupedBackground).ignoresSafeArea())
+        } else { content }
     }
 }
 
@@ -1858,6 +1970,35 @@ final class ReceiverModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        bindSessionAccess()
+    }
+
+    private func bindSessionAccess() {
+        let access = SessionAccess.shared
+        receiver.requestSessionAccess = { access.requestSession() }
+        access.$status.map(\.allowsSession).removeDuplicates().sink { [weak receiver] allowed in
+            guard let receiver else { return }
+            receiver.setSessionsAllowed(allowed)
+            guard !allowed else { return }
+            let trusted = TrustedConnections.shared
+            let pending = trusted.connecting || trusted.awaitingPairedMac != nil
+            guard pending || receiver.connected || receiver.link.phase.isInTransition
+                    || RemoteAccessClient.shared.ownsSession else { return }
+            if pending { trusted.cancel() }
+            receiver.disconnectFromSessionControls {}
+            access.showPlans.send()
+        }.store(in: &cancellables)
+
+        // Video needs a first frame, Trackpad needs a negotiated input session.
+        // Keep accounting independent of which view or sheet is on the screen.
+        Publishers.CombineLatest4(receiver.$connected, receiver.$link, receiver.$videoSize, receiver.$trackpadOnlySessionID)
+            .map { connected, link, size, trackpadID in
+                connected && (trackpadID != nil || (link.phase.isStreaming && size != .zero))
+            }
+            .removeDuplicates()
+            .sink { access.session($0) }
+            .store(in: &cancellables)
+        if !isOfflineUIPreview { access.start() }
     }
 
     #if DEBUG

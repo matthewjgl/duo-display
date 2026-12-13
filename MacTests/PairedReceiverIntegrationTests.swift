@@ -279,6 +279,32 @@ final class CableHoldTests: XCTestCase {
         super.tearDown()
     }
 
+    func testExhaustedReceiverDeclinesBothCableAndPairedRedialsUntilAccessReturns() throws {
+        let (receiver, port) = makeReceiver()
+        receiver.setSessionsAllowed(false)
+        let decline = readFrames(dialUSB(port), timeout: 5) { _ in false }
+        XCTAssertEqual(decline.objects.first?["type"] as? String, "closing")
+        XCTAssertFalse(decline.objects.contains { $0["type"] as? String == "hello" })
+
+        let key = SymmetricKey(size: .bits256)
+        let ready = expectation(description: "paired discovery stays available")
+        var pairedPort: NWEndpoint.Port?
+        try receiver.startPairedStream(key: key, identity: "access-test", onReady: { pairedPort = $0; ready.fulfill() })
+        wait(for: [ready], timeout: 5)
+        func dial() throws -> NWConnection {
+            let socket = NWConnection(host: "127.0.0.1", port: try XCTUnwrap(pairedPort),
+                                      using: PairedTransport.parameters(key: key, identity: "access-test"))
+            sockets.append(socket)
+            socket.start(queue: DispatchQueue(label: "access-test"))
+            return socket
+        }
+        XCTAssertNil(firstHello(try dial()))
+        XCTAssertFalse(receiver.connected)
+        receiver.setSessionsAllowed(true)
+        XCTAssertNotNil(firstHello(try dial()))
+        XCTAssertTrue(waitUntil { receiver.connected })
+    }
+
     func testUserDisconnectHoldsTheCableThroughSecondDisplayUntilCableIsChosenAgain() throws {
         let (receiver, port) = makeReceiver()
 

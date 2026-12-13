@@ -511,7 +511,7 @@ struct PhoneDevicesSection<Footer: View>: View {
             connectDesktop(route, to: mac)
             return
         }
-        guard canConnect, previewScene == nil else { return }
+        guard canConnect, receiver.requestSessionAccess(), previewScene == nil else { return }
         client.clearFailure()
         startSecondDisplay(mac)
     }
@@ -575,7 +575,7 @@ struct PhoneDevicesSection<Footer: View>: View {
         switch displayedPhase {
         case .connecting, .reconnecting: return .connecting(client.activeRoute)
         case .connected: return .connected(client.activeRoute)
-        case .idle, .failed: return nil
+        case .idle, .macLocked, .failed: return nil
         }
     }
 
@@ -620,6 +620,8 @@ struct PhoneDevicesSection<Footer: View>: View {
             }
         case .reconnecting(let name):
             progress(client.waitingForMacWake ? "Waiting for \(name) to wake…" : "Reconnecting to \(name)…") { client.cancel() }
+        case .macLocked(let state):
+            progress("Unlock on \(state.name) to resume…") { client.cancel() }
         case .connected(let name):
             PhoneHomeCard {
                 if let route = client.activeRoute {
@@ -669,6 +671,7 @@ struct PhoneDevicesSection<Footer: View>: View {
 
     private func connectDesktop(_ route: DesktopConnectionRoute, to mac: TrustedPeerRegistry.Record) {
         guard canConnect else { return }
+        guard receiver.requestSessionAccess() else { routeMac = nil; return }
         #if DEBUG
         if previewScene != nil {
             if routeMac != nil {
@@ -685,7 +688,7 @@ struct PhoneDevicesSection<Footer: View>: View {
     }
 
     private func openTrackpad() {
-        guard canConnect, let mac = selectedMac else { return }
+        guard canConnect, let mac = selectedMac, receiver.requestSessionAccess() else { return }
         #if DEBUG
         if previewScene != nil { previewTrackpad = true; return }
         #endif
@@ -742,6 +745,7 @@ struct PhoneDevicesSection<Footer: View>: View {
     /// Cable proof arrives only with the app in front. Allow time for it
     /// before starting the first connection attempt.
     private func connectBest(to mac: TrustedPeerRegistry.Record) {
+        guard receiver.requestSessionAccess() else { return }
         #if DEBUG
         if previewScene != nil {
             let decision = MacHomeWidgetState.connectBest(
@@ -810,7 +814,7 @@ struct PhoneDevicesSection<Footer: View>: View {
         case .awayFromHome:
             state = if let previewScene { previewScene == "offline" ? nil : .online } else { client.availability[mac.id] }
             missing = client.remoteMacIDs.contains(mac.id) ? .checking :
-                .unavailable(summary: "Not set up", detail: "Set up Away from Home in SideExtend on your Mac.")
+                .unavailable(summary: "Not set up", detail: "Configure a relay URL in SideExtend → Remote Control on your Mac, then pair with its QR code.")
         }
         let readiness: DesktopRouteStatus.Readiness
         switch state {

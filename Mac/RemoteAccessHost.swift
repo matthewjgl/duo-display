@@ -79,6 +79,7 @@ final class RemoteAccessHost: ObservableObject {
                 return !self.disabledPeers.contains(peer) && !TrustedPeerRegistry.isRevoked(peer, defaults: self.defaults)
             },
             availability: Self.availability,
+            isSessionLocked: Self.isSessionLocked,
             startStream: { [weak self] request, events in self?.startSender(request, events) ?? .init(stop: {}) },
             trackpadAvailability: Self.trackpadAvailability,
             previewPort: { TrustedConnections.shared.listeningPort(for: $0) }))
@@ -94,11 +95,14 @@ final class RemoteAccessHost: ObservableObject {
     }
 
     /// Public, read-only checks. A locked Mac stays locked: the phone is told why.
+    static func isSessionLocked() -> Bool {
+        MacSessionLockState.current().locked
+    }
+
     private static func sessionAvailability() -> String? {
-        if let session = CGSessionCopyCurrentDictionary() as? [String: Any] {
-            if session["CGSSessionScreenIsLocked"] as? Bool == true { return "The Mac is locked. Unlock it at the Mac, then try again." }
-            if session[kCGSessionOnConsoleKey as String] as? Bool == false { return "The Mac’s user session isn’t active. Log in at the Mac, then try again." }
-        }
+        let state = MacSessionLockState.current()
+        if state.locked { return RemoteAccess.macLockedReason }
+        if !state.onConsole { return "The Mac’s user session isn’t active. Log in at the Mac, then try again." }
         return nil
     }
 
@@ -170,6 +174,8 @@ final class RemoteAccessHost: ObservableObject {
         return .init(stop: { [weak self] in
             task.cancel(); sender.stop()
             if self?.curtain.engaged == true { self?.curtain.disengage(reason: "Session ended") }
+        }, lock: {
+            sender.handleMacSessionLocked()
         })
     }
 
@@ -209,6 +215,7 @@ final class RemoteAccessHost: ObservableObject {
         refresh()
     }
     func refresh() { coordinator.refresh() }
+    func handleSessionLocked() { coordinator.notifySessionLocked() }
     func announceSleep() { sender?.announceRemoteHostSleep() }
     func recoverRelayReachability() { coordinator.recoverRelayReachability() }
     func requestFromTrustedLAN(_ peer: String, request: TrustedConnections.RemoteRequest) -> TrustedConnections.RemoteReply {

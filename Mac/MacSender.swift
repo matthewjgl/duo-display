@@ -220,6 +220,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             $0.codec.lowercased() == VideoStreamConfiguration.hevcCodec }) == true
     }
     private var stopped = false
+    /// Set immediately when macOS reports the screen locked; blocks all remote
+    /// input and halts capture until unlocked. Never unlocks or bypasses macOS.
+    private var sessionLocked = false
     // The liveness monitors are self-rescheduling chains guarded only by
     // `stopped`; arm them at most once per instance so a double start() can't
     // stack parallel loops (the failure mode behind #75). Mirrors the
@@ -583,9 +586,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // keyframe on — so keep the last frame around and re-encode it.
     private var lastPixelBuffer: CVPixelBuffer?
     private var lastCaptureAt = Date.distantPast
-    /// Debounced replay after encoder/send backpressure drops a frame.
-    /// At most one timer is active; each new drop resets the 30ms deadline.
+    /// One pending replay, cancelled by the next successful submission.
     private var dropReplayTimer: DispatchSourceTimer?
+    private var finalFrameRetry = FinalFrameRetry()
     #if DEBUG
     /// Settle refinement (#322 step 2, Debug-only experiment): once capture has been
     /// quiet for `refineIdleMs`, re-encode `lastPixelBuffer` for
@@ -1115,6 +1118,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         try ensureActiveDisplay(vd)
+        await MainActor.run { vd.ensureNotMirrored() }
         inputInjector = InputInjector(displayID: vd.displayID)
         try await startCapture(display: captureDisplay,
                                sourcePixelsWide: vd.pixelsWide,
@@ -1640,7 +1644,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     receiverCapabilities: info.videoCaps,
                     displayMaxFrameRate: info.displayMaxFrameRate,
                     presentable: presentable,
-                    requestedFramesPerSecond: requestedFPS)
+                    requestedFramesPerSecond: requestedFPS,
+                    localDesktop: localDesktop)
                 : try VideoStreamConfiguration.make(
                     source: source,
                     quality: quality,
@@ -1649,7 +1654,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     receiverCapabilities: info.videoCaps,
                     displayMaxFrameRate: info.displayMaxFrameRate,
                     presentable: presentable,
-                    requestedFramesPerSecond: requestedFPS)
+                    requestedFramesPerSecond: requestedFPS,
+                    localDesktop: localDesktop)
         }
         var selected = try select(preferredCodec(for: info, source: source))
         var pixelsWide = selected.encodedSize.width
@@ -1662,8 +1668,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = pixelsWide
         config.height = pixelsHigh
-        if mode == .remote {
+        if mode == .remote || mode == .extend {
             config.preservesAspectRatio = true
+        }
+        if mode == .remote {
             RemoteCapture.excludeChildWindows(config)
         }
         // Ask for 120 even though the virtual display is 60Hz: requesting
@@ -2104,10 +2112,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// which was already how those transitions healed before this check
     /// existed.
     private var consoleIsInteractive: Bool {
-        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
-        let onConsole = info[kCGSessionOnConsoleKey as String] as? Bool ?? true
-        let locked = info["CGSSessionScreenIsLocked"] as? Bool ?? false
-        return onConsole && !locked
+        MacSessionLockState.current().isInteractive
     }
 
     /// Whether a recovery attempt can succeed right now. SCK finds no
@@ -3621,6 +3626,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         lastPixelBuffer = pixelBuffer
+        if localDesktop { finalFrameRetry.captured() }
         lastCaptureAt = Date()
         capFrames += 1
         #if DEBUG
@@ -3685,10 +3691,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // fixed delay that is too short for slower receiver envelopes.
         let framesPerSecond = activeStreamConfigurationSnapshot?.framesPerSecond ?? 60
         let delay = max(1, Int(ceil(1_000 / Double(framesPerSecond))))
+        let generation = captureGenerationNow
+        let connection = connectionGeneration
         timer.schedule(deadline: .now() + .milliseconds(delay))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.dropReplayTimer = nil
+            guard generation == self.captureGenerationNow, connection == self.connectionGeneration else { return }
             self.replayLastFrameAfterDrop()
         }
         timer.resume()
@@ -3808,6 +3817,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         if remoteWireMode != nil,
            let bitrate = remoteBitrate.recover(base: baseBitrate, now: ProcessInfo.processInfo.systemUptime) {
             setEncoderBitrate(bitrate)
+            Log.info("remote video recovered: target \(bitrate) bps")
         }
         if congestionUntil > 0, ProcessInfo.processInfo.systemUptime >= congestionUntil {
             congestionUntil = 0
@@ -3823,6 +3833,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         pendingEncodes += 1
         pipelineLock.unlock()
         let deliveryGeneration = connectionGeneration
+        let capture = finalFrameRetry.capture
         let capturedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
         var frameProperties: CFDictionary?
         if needsKeyframe {
@@ -3836,7 +3847,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             duration: .invalid,
             frameProperties: frameProperties,
             infoFlagsOut: nil
-        ) { [weak self] status, _, buffer in
+        ) { [weak self] status, flags, buffer in
             guard let self else { return }
             var deliveryEnqueued = false
             defer {
@@ -3844,6 +3855,19 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             self.noteEncodeResult(succeeded: status == noErr && buffer != nil)
             guard status == noErr, let buffer else {
+                if self.localDesktop, status == noErr, flags.contains(.frameDropped) {
+                    // VideoToolbox skipped a submitted frame under rate pressure.
+                    // A still desktop won't produce another capture to replace it.
+                    self.queue.async { [weak self] in
+                        guard let self, !self.stopped, self.connectionReady,
+                              self.connectionGeneration == deliveryGeneration,
+                              self.captureGenerationNow == generation, self.lastPixelBuffer != nil,
+                              self.dropReplayTimer == nil,
+                              self.finalFrameRetry.retryDroppedOutput(for: capture) else { return }
+                        self.scheduleDropReplayTimer()
+                    }
+                    return
+                }
                 // A session rejecting every frame looks healthy in all other
                 // counters — the receiver just stays black. Don't be silent.
                 self.pipelineLock.lock()
@@ -4220,6 +4244,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         remoteWireMode != .trackpad && permitsRelativeInput && (lastHello?.protocolVersion ?? 1) >= WireProtocol.keyboardWireVersion
     }
     private var permitsRelativeInput: Bool {
+        guard !sessionLocked && consoleIsInteractive else { return false }
         if case .tcp = transport { return requiredPairedPeer != nil }
         return true // OS-trusted USB/usbmux/accessory transport
     }
@@ -5355,6 +5380,31 @@ extension MacSender {
         queue.async { [weak self] in
             guard let self, self.remoteSessionNonce != nil else { return }
             self.sendJSONFrame("{\"type\":\"\(WireMessage.hostWillSleep)\"}")
+        }
+    }
+    /// Immediately blocks remote input, notifies the authenticated phone that
+    /// the Mac session is locked, and stops screen capture so no frames leak.
+    func handleMacSessionLocked() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.sessionLocked = true
+            self.inputInjector?.releaseAll()
+            self.directTypingIntent.cancel()
+            if self.remoteSessionNonce != nil {
+                self.sendJSONFrame("{\"type\":\"\(WireMessage.hostLocked)\"}")
+            }
+            if let activeStream = self.stream {
+                self.stream = nil
+                activeStream.stopCapture { _ in }
+            }
+            Log.info("mac session locked — capture stopped and remote input blocked")
+        }
+    }
+    /// Re-enables input gating only after macOS reports the console interactive again.
+    func handleMacSessionUnlocked() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.consoleIsInteractive else { return }
+            self.sessionLocked = false
         }
     }
     var isRemote: Bool { mode == .remote }

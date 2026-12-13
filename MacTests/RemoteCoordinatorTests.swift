@@ -274,6 +274,26 @@ final class RemoteCoordinatorTests: XCTestCase {
         return host
     }
 
+    func testDailyLimitPreventsOutgoingSessionsAndKeepsThePairing() async throws {
+        let (client, receiver, defaults) = try makePhone(relay: false)
+        let trusted = try XCTUnwrap(lastTrusted)
+        receiver.requestSessionAccess = { false }
+        client.connectQuickly(macID: macID, name: "Mac", receiver: receiver, startingWith: .wifi)
+        client.connectTrackpad(macID: macID, name: "Mac", receiver: receiver)
+        client.connect(macID: macID, name: "Mac", receiver: receiver, route: .usb)
+        client.connect(macID: macID, name: "Mac", receiver: receiver, mode: .secondDisplay)
+        XCTAssertFalse(client.ownsSession)
+        XCTAssertNil(failure(client), "A blocked route should not report a network failure")
+        XCTAssertFalse(trusted.connectAfterPairing(macID, receiver: receiver))
+        XCTAssertFalse(trusted.connectPeer(macID))
+        XCTAssertNil(trusted.awaitingPairedMac)
+        XCTAssertEqual(defaults.stringArray(forKey: "duo.securePeers.v1"), [macID])
+
+        receiver.requestSessionAccess = { true }
+        XCTAssertTrue(trusted.connectPeer(macID))
+        XCTAssertEqual(trusted.awaitingPairedMac, macID)
+    }
+
     func testExistingPairStartsRemoteDesktopOverWiFiWithNoRelayAndRejectsReplay() async throws {
         let mac = makeHost(hasRelay: false); mac.setEnabled(true)
         _ = try makeTrustedLANHost(mac)
@@ -1192,6 +1212,28 @@ final class RemoteCoordinatorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(stream.hellos, 2)
         XCTAssertTrue(receiver.remoteSecondDisplay)
         XCTAssertEqual(streams.count, 1)
+        client.cancel()
+        XCTAssertEqual(client.phase, .idle)
+    }
+
+    func testSecondDisplayOverLocalWiFiUsesDirectLocalPolicy() async throws {
+        let host = makeHost(hasRelay: false)
+        host.setEnabled(true)
+        _ = try makeTrustedLANHost(host)
+        let (client, receiver, _) = try makePhone(relay: false)
+        let trusted = try XCTUnwrap(lastTrusted)
+        try await until { trusted.result(for: self.macID) != nil }
+
+        client.connect(macID: macID, name: "Studio", receiver: receiver, mode: .secondDisplay, route: .wifi)
+        try await until { self.connected(client) && receiver.videoSize != .zero }
+
+        let stream = try XCTUnwrap(streams.last)
+        XCTAssertEqual(stream.request.mode, .secondDisplay)
+        XCTAssertTrue(stream.request.localDesktop)
+        XCTAssertEqual(host.active?.path, .direct)
+        XCTAssertTrue(receiver.remoteSecondDisplay)
+        XCTAssertEqual(receiver.videoSize, CGSize(width: 640, height: 360))
+
         client.cancel()
         XCTAssertEqual(client.phase, .idle)
     }

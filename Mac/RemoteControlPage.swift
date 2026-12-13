@@ -11,7 +11,7 @@ struct RemoteControlPage: View {
     @ObservedObject private var host = RemoteAccessHost.shared
     @State private var serverDraft = RemoteAccessHost.shared.serverText
     @State private var serverError: String?
-    @State private var showRelaySettings = false
+    @State private var showRelaySettings = RemoteAccessHost.shared.server == nil
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
     @State private var offerOpenAtLogin = false
@@ -81,19 +81,26 @@ struct RemoteControlPage: View {
             DuoMacCard("Pair for Away from Home", symbol: "qrcode") {
                 Text(pairingInstructions)
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text("Pair in SideExtend on both devices. Tailscale is optional.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(host.server == nil
+                     ? "Tailscale is optional once a relay address is configured. Same-network Wi-Fi / LAN and Second Display don’t need a relay."
+                     : "Pair in SideExtend on both devices. Tailscale is optional.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if host.checkingRelayForInvitation {
                     HStack {
                         ProgressView().controlSize(.small)
                         Button("Cancel", role: .cancel) { host.cancelInvitation() }
                     }
                 } else {
-                    Button {
-                        host.createInvitation(name: Host.current().localizedName ?? "Mac")
-                    } label: { Label("Show pairing QR code", systemImage: "qrcode") }
-                    .buttonStyle(.macPrimary)
-                    .disabled(!host.enabled || host.server == nil || host.invitation != nil)
+                    HStack(spacing: 10) {
+                        Button {
+                            host.createInvitation(name: Host.current().localizedName ?? "Mac")
+                        } label: { Label("Show pairing QR code", systemImage: "qrcode") }
+                        .buttonStyle(.macPrimary)
+                        .disabled(!host.enabled || host.server == nil || host.invitation != nil)
+                        if host.server == nil {
+                            Button("Open Relay settings") { showRelaySettings = true }
+                        }
+                    }
                 }
                 if let text = host.invitationStatus {
                     Text(text).font(.caption).foregroundStyle(.secondary)
@@ -192,7 +199,7 @@ struct RemoteControlPage: View {
 
     private var pairingInstructions: String {
         guard host.enabled else { return "Turn on Allow Remote Control above to show a pairing code." }
-        guard host.server != nil else { return "Add a relay address above to show a pairing code." }
+        guard host.server != nil else { return "No public relay is bundled in this build. Enter a SideExtend relay URL (wss://…/v1/relay) in Relay settings above to enable QR pairing." }
         return "Scan the code in SideExtend on your phone. Check the matching six-digit code and approve on both devices for a new pairing."
     }
 
@@ -234,7 +241,9 @@ private struct TailscaleSetupCard: View {
 
     var body: some View {
         DuoMacCard("Tailscale for Away from Home", symbol: "lock.shield") {
-            Text("Wi-Fi / LAN and the standard Away from Home connection work without Tailscale.")
+            Text(relayConfigured
+                 ? "Wi-Fi / LAN and the standard Away from Home connection work without Tailscale."
+                 : "Wi-Fi / LAN works on the same network without Tailscale. Away from Home requires a SideExtend relay address in Relay settings above; Tailscale is optional.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             DisclosureGroup("Set up Tailscale") {
                 VStack(alignment: .leading, spacing: 10) {

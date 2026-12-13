@@ -73,6 +73,45 @@ final class LiveLatency: ObservableObject {
     @Published var kind = ""
 }
 
+/// Rolling 1-second count of frames actually delivered (presented on glass on
+/// the Metal path, or enqueued on the display layer otherwise). Replaces the
+/// raw 250 ms packet-arrival counter that could swing between 4 and 120 FPS on
+/// bursty TCP delivery or overwritten latest-wins frames.
+struct DeliveredFrameRate: Equatable {
+    static let window: TimeInterval = 1.0
+    private var timestamps: [TimeInterval] = []
+    private var startedAt: TimeInterval?
+
+    mutating func record(at now: TimeInterval) {
+        guard now.isFinite, now > 0 else { return }
+        if startedAt == nil { startedAt = now }
+        timestamps.append(now)
+        prune(now: now)
+    }
+
+    mutating func rate(at now: TimeInterval) -> Int {
+        guard now.isFinite, now > 0 else { return 0 }
+        prune(now: now)
+        guard !timestamps.isEmpty, let startedAt else { return 0 }
+        let span = min(Self.window, max(0.25, now - startedAt))
+        return Int((Double(timestamps.count) / span).rounded())
+    }
+
+    mutating func reset() {
+        timestamps.removeAll(keepingCapacity: true)
+        startedAt = nil
+    }
+
+    private mutating func prune(now: TimeInterval) {
+        let cutoff = now - Self.window
+        if let firstValid = timestamps.firstIndex(where: { $0 > cutoff }) {
+            if firstValid > 0 { timestamps.removeFirst(firstValid) }
+        } else {
+            timestamps.removeAll(keepingCapacity: true)
+        }
+    }
+}
+
 // MARK: - Peer-driven update signals (issue #132)
 
 /// What the connected (sending) Mac tells us about compatibility. The iOS app
@@ -223,9 +262,16 @@ final class StreamReceiver: ObservableObject {
     /// on that attempt's listener). Clients must match it, never just `connected`.
     @Published private(set) var remoteSessionID: Data?
     private var remoteHostSleepingFor: Data?
+    private var remoteHostLockedFor: Data?
+    @MainActor var onRemoteHostLocked: (@MainActor (Data) -> Void)?
     @MainActor func consumeRemoteHostSleep(for session: Data) -> Bool {
         guard remoteHostSleepingFor == session else { return false }
         remoteHostSleepingFor = nil
+        return true
+    }
+    @MainActor func consumeRemoteHostLocked(for session: Data) -> Bool {
+        guard remoteHostLockedFor == session else { return false }
+        remoteHostLockedFor = nil
         return true
     }
     @Published private(set) var trackpadOnlySessionID: Data?
@@ -251,6 +297,16 @@ final class StreamReceiver: ObservableObject {
     /// stays registered for wake, but must not adopt a redialing Mac and
     /// rebuild its display on a screen nobody can see. Receive queue.
     private var pairedAdmissionSuspended = false
+
+    /// The phone checks an explicit Connect action before dialing. The receive
+    /// queue also guards Mac-initiated connections and handoffs. Discovery and
+    /// pairing have independent listeners and stay available.
+    @MainActor var requestSessionAccess: () -> Bool = { true }
+    private var sessionsAllowed = true
+
+    func setSessionsAllowed(_ allowed: Bool) {
+        queue.async { self.sessionsAllowed = allowed }
+    }
 
     /// Local integration entry point; the pairing UI must call this only for
     /// a verified Keychain peer. Separate TLS port preserves usbmux on 9000.
@@ -337,7 +393,7 @@ final class StreamReceiver: ObservableObject {
                     guard case .hostPort(let host, _) = candidate.endpoint,
                           RemoteAccess.isTailscaleAddress("\(host)") else { candidate.cancel(); return }
                 }
-                guard !self.pairedAdmissionSuspended else { candidate.cancel(); return }
+                guard self.sessionsAllowed, !self.pairedAdmissionSuspended else { candidate.cancel(); return }
                 guard self.pendingPairedConnections.count < 8 else { candidate.cancel(); return }
                 self.pendingPairedConnections.append(candidate)
                 // NWConnection.ready is reached only after the TLS PSK handshake.
@@ -527,6 +583,7 @@ final class StreamReceiver: ObservableObject {
 
     private var framesThisWindow = 0
     private var fpsWindowStart = Date()
+    private var deliveredFPS = DeliveredFrameRate()
     private var bytesThisWindow = 0
     private var stallsThisWindow = 0
     private var decodeFlushes = 0
@@ -611,10 +668,11 @@ final class StreamReceiver: ObservableObject {
     /// Called by the renderer's presented handler: maps the CACurrentMediaTime-
     /// based glass timestamp into wall-clock ms and computes true photon e2e.
     func recordPresented(presentedTime: CFTimeInterval, captureMs: Double?) {
-        guard let captureMs, presentedTime > 0 else { return }
+        guard presentedTime > 0 else { return }
         let presentedWallMs = nowMs - (CACurrentMediaTime() - presentedTime) * 1000
         queue.async {
-            guard let offset = self.clockOffsetMs else { return }
+            self.deliveredFPS.record(at: presentedTime)
+            guard let captureMs, let offset = self.clockOffsetMs else { return }
             let photon = (presentedWallMs + offset) - captureMs
             if photon > -50, photon < 5000 {
                 self.photonWindow.append(max(photon, 0))
@@ -1305,10 +1363,11 @@ final class StreamReceiver: ObservableObject {
                 Log.info("Rejected unpaired LAN stream; matching-code pairing is required")
                 return
             }
-            if self.cableHeld, DirectCable.isLoopback(conn.endpoint) {
+            if (self.cableHeld || !self.sessionsAllowed), DirectCable.isLoopback(conn.endpoint) {
                 self.declineHeldCable(conn)
                 return
             }
+            guard self.sessionsAllowed else { conn.cancel(); return }
             Log.info("new connection from \(String(describing: conn.endpoint))")
             // usbmux-forwarded (cable) connections arrive from loopback;
             // anything else came over the network.
@@ -1429,6 +1488,7 @@ final class StreamReceiver: ObservableObject {
 
     private func adopt(_ conn: NWConnection, greeted: Bool = false, initialData: Data? = nil,
                        authenticated: Bool = false) {
+        guard sessionsAllowed else { conn.cancel(); return }
         guard authenticated || (!(pairedRemote && exclusiveRemote && pairedListener != nil) &&
                 Self.allowsPlainChannel(endpoint: conn.endpoint, requiresPairing: pairedLANRequired)) else {
             conn.cancel()
@@ -1598,7 +1658,8 @@ final class StreamReceiver: ObservableObject {
               let type = obj["type"] as? String else { return }
         if pairedRemoteMode == .trackpad, connection === pairedConnection {
             switch type {
-            case WireMessage.welcome, WireMessage.sessionEnd, WireMessage.updateRequired, WireMessage.hostWillSleep,
+            case WireMessage.welcome, WireMessage.sessionEnd, WireMessage.updateRequired,
+                 WireMessage.hostWillSleep, WireMessage.hostLocked,
                  "ping", "pong", "remotePath", "trackpadTiming", "trackpadGestureResult", "trackpadFeedback": break
             default: return
             }
@@ -1610,6 +1671,17 @@ final class StreamReceiver: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.remoteSessionID == session else { return }
                 self.remoteHostSleepingFor = session
+            }
+        case WireMessage.hostLocked:
+            guard pairedRemote, let conn = connection, conn === pairedConnection,
+                  let session = pairedRemoteSessionID else { return }
+            displayLayer.flushAndRemoveImage()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.remoteSessionID == session else { return }
+                self.remoteHostLockedFor = session
+                self.videoSize = .zero
+                self.resetInputs()
+                self.onRemoteHostLocked?(session)
             }
         case FileTransferWire.accept, FileTransferWire.ack, FileTransferWire.done, FileTransferWire.reject:
             guard let conn = connection, conn === pairedConnection || transport == "USB" else { return }
@@ -1941,6 +2013,11 @@ final class StreamReceiver: ObservableObject {
         lastFrameAt = nil
         frameIntervals.removeAll()
         decodeFlushes = 0
+        deliveredFPS.reset()
+        framesThisWindow = 0
+        fpsWindowStart = Date()
+        liveFrames = 0
+        liveTickStart = Date()
         liveGlass = false
         liveSamples.removeAll()
         reportSamples.removeAll()
@@ -2130,13 +2207,31 @@ final class StreamReceiver: ObservableObject {
     }
     /// Main thread. The first report on a connection restores the saved choice
     /// (a remembered monitor that is gone simply leaves the own display shown).
+    /// Second Display always starts on the extended display with Follow Mouse off.
+    static func initialDisplayViewRequest(for state: DisplayViewState,
+                                          secondDisplay: Bool,
+                                          preference: DisplayViewPreference) -> DisplayViewRequest? {
+        if secondDisplay {
+            let target = state.viewing == DisplayViewWire.ownToken ? nil : DisplayViewWire.ownToken
+            let follow: Bool? = state.follow ? false : nil
+            if target != nil || follow != nil {
+                return DisplayViewRequest(target: target, follow: follow, restore: true)
+            }
+            return nil
+        }
+        return preference.restoreRequest(for: state)
+    }
+
     private func applyDisplayViewState(_ state: DisplayViewState) {
         guard macSupportsDisplayViews else { return }
         if let current = displayViewState, current.seq > state.seq, current.displays == state.displays { return }
         displayViewState = state
         guard !displayViewRestored else { return }
         displayViewRestored = true
-        if let request = DisplayViewPreference.load(scope: displayViewScope).restoreRequest(for: state) { sendControl(request.object) }
+        if let request = Self.initialDisplayViewRequest(for: state, secondDisplay: remoteSecondDisplay,
+                                                        preference: DisplayViewPreference.load(scope: displayViewScope)) {
+            sendControl(request.object)
+        }
     }
     /// Ask the Mac to turn its Privacy Screen on/off. The UI reflects only the
     /// state the Mac reports back.
@@ -2954,6 +3049,7 @@ final class StreamReceiver: ObservableObject {
                 displayLayer.flush()
             }
             displayLayer.enqueue(sample)
+            deliveredFPS.record(at: CACurrentMediaTime())
         }
 
         // Per-frame timing for the performance overlay.
@@ -2991,7 +3087,7 @@ final class StreamReceiver: ObservableObject {
         liveTick(now)
         let elapsed = now.timeIntervalSince(fpsWindowStart)
         if elapsed >= 1.0 {
-            let fps = Int(Double(framesThisWindow) / elapsed)
+            let fps = deliveredFPS.rate(at: CACurrentMediaTime())
             var stats = PerfStats()
             stats.fps = fps
             stats.mbps = Double(bytesThisWindow) * 8 / elapsed / 1_000_000
@@ -3119,7 +3215,7 @@ final class StreamReceiver: ObservableObject {
             liveTickStart = now
             return
         }
-        let fps = Int((Double(liveFrames) / dt).rounded())
+        let fps = deliveredFPS.rate(at: CACurrentMediaTime())
         let tickMs = liveSamples.isEmpty ? nil : percentile(liveSamples, 0.5)
         liveRolling.append(contentsOf: liveSamples)
         if liveRolling.count > 600 { liveRolling.removeFirst(liveRolling.count - 600) }
@@ -3182,6 +3278,9 @@ final class StreamReceiver: ObservableObject {
             guard let self else { return }
             if status == noErr, let imageBuffer {
                 self.decodeWindow.append(self.nowMs - t0)
+                #if targetEnvironment(simulator)
+                self.deliveredFPS.record(at: CACurrentMediaTime())
+                #endif
                 self.onDecodedFrame?(imageBuffer, captureMs)
             } else {
                 if self.decodeErrorCount % 60 == 0 {

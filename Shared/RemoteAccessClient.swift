@@ -21,6 +21,7 @@ final class RemoteAccessClient: ObservableObject {
         case connecting(String, Stage)
         case connected(String)
         case reconnecting(String)
+        case macLocked(LockedMacSessionState)
         case failed(String, wifiCode: WiFiSupportCode? = nil)
     }
 
@@ -67,7 +68,7 @@ final class RemoteAccessClient: ObservableObject {
 
     struct Dependencies {
         var ownID: () -> String = { PairingApprovalCoordinator.localID }
-        var key: (String) -> SymmetricKey? = { try? SecurePairingKeyStore.load(peerID: $0) }
+        var key: @Sendable (String) -> SymmetricKey? = { try? SecurePairingKeyStore.load(peerID: $0) }
         /// Return the phone to its normal local (Wi-Fi/USB) listener.
         /// The LAN coordinator that must not fight Remote Control for the listener.
         var trusted: @MainActor () -> TrustedConnections = { TrustedConnections.shared }
@@ -94,7 +95,11 @@ final class RemoteAccessClient: ObservableObject {
         var pairLegTimeout: TimeInterval = 30
         var defaults: UserDefaults = .standard
         var cableControlPort: NWEndpoint.Port = RemoteCableControl.port
+        var biometricApprover: any BiometricApproving = SystemBiometricApprover()
+        var lockPollInterval: TimeInterval = 1.5
     }
+
+    var biometricCapability: BiometricCapability { deps.biometricApprover.capability() }
 
     @Published private(set) var phase: Phase = .idle
     /// The Mac the current attempt is for (UI progress on the selected row only).
@@ -135,10 +140,12 @@ final class RemoteAccessClient: ObservableObject {
     private var cableListener: NWListener?
     private var cableConnections: [NWConnection] = []
     private var cableExpiry: [String: Task<Void, Never>] = [:]
+    private var macUnlockPollTask: Task<Void, Never>?
+    private var macUnlockPollMailbox: RemoteMailbox?
     private static let quickConnectAttemptTimeout: TimeInterval = 8
 
     /// Everything one connect attempt owns; torn down exactly once.
-    private final class Attempt {
+    @MainActor private final class Attempt {
         let id = UUID(), macID: String, name: String, nonce: Data, keys: RemoteAccess.Keys
         let mode: RemoteAccess.Mode
         let route: DesktopConnectionRoute?
@@ -450,7 +457,7 @@ final class RemoteAccessClient: ObservableObject {
     /// the bidirectional, challenge-bound pair proof authorizes the operation.
     func startCableAvailability() {
         guard cableListener == nil else { return }
-        let parameters = NWParameters.tcp
+        let parameters = RemoteAccess.lowLatencyTCPParameters()
         parameters.requiredInterfaceType = .loopback
         guard let listener = try? NWListener(using: parameters, on: deps.cableControlPort) else { return }
         cableListener = listener
@@ -518,8 +525,21 @@ final class RemoteAccessClient: ObservableObject {
             if case .connecting = phase { phase = .connecting(pending.name, .stream) }
         }
         try await TrustedConnections.send(["proof": reply.seal(keys: keys, route: keys.macRoute)], on: connection)
+        if case .macLocked(let state) = phase, state.macID == mac, state.route == .usb {
+            if status.reason == nil && status.macLocked != true {
+                markMacUnlocked(macID: mac)
+            } else if let reason = status.reason, status.macLocked != true, reason != RemoteAccess.macLockedReason {
+                stopMacUnlockPolling()
+                phase = .failed(reason)
+            }
+            return
+        }
         if let reason = status.reason, let pending, isCurrent(pending), case .connecting = phase {
-            fail(reason)
+            if status.macLocked == true || reason == RemoteAccess.macLockedReason {
+                enterMacLocked(from: pending, interrupted: false)
+            } else {
+                fail(reason)
+            }
         }
     }
 
@@ -545,7 +565,9 @@ final class RemoteAccessClient: ObservableObject {
 
     private func startConnection(macID: String, name: String, receiver: StreamReceiver, mode: RemoteAccess.Mode,
                                  route: DesktopConnectionRoute?, fallbackRoutes: [DesktopConnectionRoute]?) {
+        guard receiver.requestSessionAccess() else { return }
         guard mode != .trackpad || route == .wifi || route == .awayFromHome else { return }
+        stopMacUnlockPolling()
         failedWiFiMacID = nil
         stopAvailabilityChecks()
         cancelPairing()
@@ -579,6 +601,10 @@ final class RemoteAccessClient: ObservableObject {
             a.tasks.append(Task { [weak self, weak a] in
                 let reply = await trusted.requestRemoteControl(from: macID)
                 guard let self, let a, self.isCurrent(a), !Task.isCancelled else { return }
+                if reply?.macLocked == true || reply?.error == RemoteAccess.macLockedReason {
+                    self.enterMacLocked(from: a, interrupted: false)
+                    return
+                }
                 if let error = reply?.error { self.fail(error); return }
                 if let relay = reply?.relay { self.remember(server: relay, for: macID) }
                 a.canFallBackToDirect = reply?.relay != nil
@@ -672,7 +698,15 @@ final class RemoteAccessClient: ObservableObject {
         if a.route == .wifi && !a.wifiStreamOnControl { requiredInterface = .wifi }
         #endif
         do {
-            try receiver.startPairedStream(key: key, identity: TrustedConnections.identity(ownID, macID), onReady: { [weak self, weak a] port in
+            receiver.onRemoteHostLocked = { [weak self, weak a] session in
+                guard let self, let a, self.isCurrent(a), a.nonce == session else { return }
+                let wasConnected: Bool
+                if case .connected = self.phase { wasConnected = true } else { wasConnected = false }
+                self.enterMacLocked(from: a, interrupted: wasConnected)
+            }
+            // These callbacks run on the video queue. Only the key check is
+            // synchronous there. Session state belongs to the main actor.
+            try receiver.startPairedStream(key: key, identity: TrustedConnections.identity(ownID, macID), onReady: { @Sendable [weak self, weak a] port in
                 Task { @MainActor in
                     guard let self, let a, self.isCurrent(a) else { return }
                     a.listenerPort = port
@@ -681,14 +715,14 @@ final class RemoteAccessClient: ObservableObject {
                         self.armRelay(a, server: server)
                     } else if a.route != .usb { self.sendLocalRequest(a, port: port) }
                 }
-            }, authorize: { [deps] in
-                guard let current = deps.key(macID) else { return false }
+            }, authorize: { @Sendable [lookup = deps.key] in
+                guard let current = lookup(macID) else { return false }
                 return TrustedConnections.sameKey(current, key)
             }, remote: true, remoteSession: a.nonce, preferredPort: preferredPort, remoteMode: a.mode,
                requiredInterface: requiredInterface, exclusiveRemote: a.route != nil || a.requiresTailscale,
                advertisePeerToPeer: a.route == .wifi && !a.wifiStreamOnControl,
                tailnetHost: a.tailnetHost,
-               onFailure: { [weak self, weak a] error in
+               onFailure: { @Sendable [weak self, weak a] error in
                 Task { @MainActor in
                     guard let self, let a, self.isCurrent(a) else { return }
                     if let preferredPort, error == .posix(.EADDRINUSE) {
@@ -775,6 +809,10 @@ final class RemoteAccessClient: ObservableObject {
                 if wifiOnly { self.wifiDiagnostic += "\nNo authenticated stream request reply" }
                 self.fail("Your Mac answered the Wi-Fi check but didn’t respond to the stream request. Try again.",
                           wifiCode: .requestUnanswered, offerRemote: true)
+                return
+            }
+            if response.macLocked || response.error == RemoteAccess.macLockedReason {
+                self.enterMacLocked(from: a, interrupted: false)
                 return
             }
             if let error = response.error { self.fail(error, wifiCode: .requestRejected); return }
@@ -952,6 +990,10 @@ final class RemoteAccessClient: ObservableObject {
         if let probe = a.supportProbe, signal.replyTo == probe {
             guard signal.kind == .probeOK || signal.kind == .declined else { return }
             a.supportProbe = nil
+            if signal.macLocked == true || signal.reason == RemoteAccess.macLockedReason {
+                enterMacLocked(from: a, interrupted: false)
+                return
+            }
             if signal.kind == .declined {
                 fail(signal.reason ?? "The Mac declined Remote Control.")
                 return
@@ -984,7 +1026,14 @@ final class RemoteAccessClient: ObservableObject {
             }
             a.accepted = true
             if case .connecting(let n, _) = phase { phase = .connecting(n, .stream) }
-        case .declined: fail(signal.reason ?? "The Mac declined Remote Control.")
+        case .declined:
+            if signal.macLocked == true || signal.reason == RemoteAccess.macLockedReason {
+                let wasConnected: Bool
+                if case .connected = phase { wasConnected = true } else { wasConnected = false }
+                enterMacLocked(from: a, interrupted: wasConnected)
+            } else {
+                fail(signal.reason ?? "The Mac declined Remote Control.")
+            }
         case .connect, .extend, .trackpad, .probe, .probeOK, .preview: break
         }
     }
@@ -1008,6 +1057,10 @@ final class RemoteAccessClient: ObservableObject {
                 a.tasks.removeAll { $0.isCancelled }
             }
         case .connected(let n):
+            if receiver.consumeRemoteHostLocked(for: a.nonce) {
+                enterMacLocked(from: a, interrupted: true)
+                return
+            }
             guard !live else { return }
             guard PhoneStreamingOptions.load(from: deps.defaults).autoReconnect else {
                 fail(disconnectMessage(for: a.route) ?? "The connection to the Mac was lost. Tap Connect to try again.",
@@ -1094,6 +1147,7 @@ final class RemoteAccessClient: ObservableObject {
 
     /// Ends the attempt; returns the phone to its local listener.
     func cancel() {
+        stopMacUnlockPolling()
         failedWiFiMacID = nil
         end(restoreLocal: true)
         phase = .idle
@@ -1103,6 +1157,7 @@ final class RemoteAccessClient: ObservableObject {
         guard let a = attempt else { return }
         attempt = nil; activeMacID = nil
         a.tearDown()
+        receiver?.onRemoteHostLocked = nil
         if restoreLocal { restoreCount += 1; deps.restoreLocal(receiver, deps.trusted()) }
         // Stepping aside (USB/local takeover, sleep): the remote listener must not stay
         // open, or the Mac's normal redial would be re-adopted over the new session.
@@ -1110,9 +1165,14 @@ final class RemoteAccessClient: ObservableObject {
     }
     /// The phone's own session controls (Disconnect): retire the remote attempt FIRST so
     /// nothing reconnects or re-arms, then disconnect and restore LAN exactly once.
-    var ownsSession: Bool { attempt != nil }
+    var ownsSession: Bool {
+        if attempt != nil { return true }
+        if case .macLocked = phase { return true }
+        return false
+    }
     func userDisconnect(completion: (() -> Void)? = nil) {
-        guard attempt != nil else { completion?(); return }
+        stopMacUnlockPolling()
+        guard attempt != nil || ownsSession else { completion?(); return }
         receiver?.holdCable()
         receiver?.resetInputs()
         end(restoreLocal: true); phase = .idle
@@ -1120,9 +1180,214 @@ final class RemoteAccessClient: ObservableObject {
     }
     /// Lock / terminate: end without touching the LAN listener (the existing
     /// sleep/wake path owns it from here).
-    func endForSleep() { guard attempt != nil else { return }; receiver?.resetInputs(); end(restoreLocal: false); phase = .idle }
+    func endForSleep() {
+        stopMacUnlockPolling()
+        guard attempt != nil || ownsSession else { return }
+        receiver?.resetInputs(); end(restoreLocal: false); phase = .idle
+    }
     /// A deliberate local Connect: end the remote attempt; LAN code owns the listener now.
-    func takeover() { guard attempt != nil else { return }; end(restoreLocal: false); phase = .idle }
+    func takeover() {
+        stopMacUnlockPolling()
+        guard attempt != nil || ownsSession else { return }
+        end(restoreLocal: false); phase = .idle
+    }
+
+    // MARK: Locked-Mac honest fallback & approval
+
+    private func enterMacLocked(from a: Attempt, interrupted: Bool) {
+        guard isCurrent(a) else { return }
+        let state = LockedMacSessionState(
+            macID: a.macID, name: a.name, mode: a.mode, route: a.route,
+            fallbackRoutes: a.fallbackRoutes, interruptedActiveSession: interrupted)
+        receiver?.resetInputs()
+        end(restoreLocal: true)
+        activeMacID = state.macID
+        phase = .macLocked(state)
+        startMacUnlockPolling(for: state)
+    }
+
+    private func stopMacUnlockPolling() {
+        macUnlockPollTask?.cancel(); macUnlockPollTask = nil
+        macUnlockPollMailbox?.cancel(); macUnlockPollMailbox = nil
+    }
+
+    private func startMacUnlockPolling(for initial: LockedMacSessionState) {
+        stopMacUnlockPolling()
+        if initial.route == .usb { startCableAvailability() }
+        let pollInterval = max(0.05, deps.lockPollInterval)
+        macUnlockPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: UInt64(pollInterval * 1_000_000_000)) } catch { return }
+                guard let self, case .macLocked(let state) = self.phase, state.macID == initial.macID else { return }
+                guard let key = self.deps.key(state.macID) else {
+                    self.stopMacUnlockPolling()
+                    self.activeMacID = nil
+                    self.phase = .failed("This Mac is no longer paired. Pair again with its QR code.")
+                    return
+                }
+                if state.macUnlocked { continue }
+                if state.route == .usb {
+                    if self.cableStatus[state.macID] == .local { self.markMacUnlocked(macID: state.macID) }
+                    continue
+                }
+                let trusted = self.deps.trusted()
+                let endpoints = trusted.wifiControlEndpoints(for: state.macID)
+                let useLAN = state.route == .wifi || (state.route != .awayFromHome && !endpoints.isEmpty)
+                if useLAN {
+                    let destination = trusted.result(for: state.macID)?.endpoint ?? endpoints.first
+                    let reply = await trusted.requestRemoteControl(from: state.macID, endpoint: destination, mode: state.mode)
+                    guard !Task.isCancelled, case .macLocked(let current) = self.phase, current.macID == state.macID else { return }
+                    guard let reply else { continue }
+                    if reply.macLocked || reply.error == RemoteAccess.macLockedReason { continue }
+                    if let error = reply.error {
+                        self.stopMacUnlockPolling()
+                        self.activeMacID = nil
+                        self.phase = .failed(error)
+                        return
+                    }
+                    self.markMacUnlocked(macID: state.macID)
+                } else if let server = self.server(for: state.macID) {
+                    let result = await self.probeMacUnlockOverRelay(macID: state.macID, key: key, server: server)
+                    guard !Task.isCancelled, case .macLocked(let current) = self.phase, current.macID == state.macID else { return }
+                    switch result {
+                    case .unlocked:
+                        self.markMacUnlocked(macID: state.macID)
+                    case .stillLocked, .transient:
+                        continue
+                    case .failed(let reason):
+                        self.stopMacUnlockPolling()
+                        self.activeMacID = nil
+                        self.phase = .failed(reason)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private enum RelayUnlockProbeResult {
+        case unlocked, stillLocked, transient, failed(String)
+    }
+
+    private func probeMacUnlockOverRelay(macID: String, key: SymmetricKey, server: RemoteAccess.Server) async -> RelayUnlockProbeResult {
+        let keys = RemoteAccess.Keys(pairingKey: key)
+        let nonce = RemoteSignal.freshNonce()
+        let me = ownID
+        let box = RemoteMailbox(server: server, route: keys.phoneRoute)
+        macUnlockPollMailbox?.cancel()
+        macUnlockPollMailbox = box
+        defer {
+            if macUnlockPollMailbox === box { macUnlockPollMailbox = nil }
+            box.cancel()
+        }
+        return await withCheckedContinuation { continuation in
+            var finished = false
+            var replay = RemoteReplayGuard()
+            var deadline: Task<Void, Never>?
+            @MainActor func finish(_ result: RelayUnlockProbeResult) {
+                guard !finished else { return }
+                finished = true
+                deadline?.cancel()
+                box.cancel()
+                continuation.resume(returning: result)
+            }
+            box.onRegistered = {
+                let probe = RemoteSignal(kind: .probe, from: me, to: macID, nonce: nonce, timestamp: Date().timeIntervalSince1970)
+                if let sealed = try? probe.seal(keys: keys, route: keys.macRoute) {
+                    box.send(to: keys.macRoute, sealed)
+                } else {
+                    finish(.transient)
+                }
+            }
+            box.onMessage = { payload in
+                guard let reply = try? RemoteSignal.open(payload, keys: keys, route: keys.phoneRoute,
+                                                         expectFrom: macID, expectTo: me, replay: &replay),
+                      reply.replyTo == nonce else { return }
+                if reply.macLocked == true || reply.reason == RemoteAccess.macLockedReason {
+                    finish(.stillLocked)
+                } else if reply.kind == .declined {
+                    finish(.failed(reply.reason ?? "The Mac declined Remote Control."))
+                } else if reply.kind == .probeOK {
+                    if let reason = reply.reason { finish(.failed(reason)) }
+                    else { finish(.unlocked) }
+                }
+            }
+            box.onNoRoute = { _ in finish(.transient) }
+            box.onState = { state in
+                switch state {
+                case .failed, .cancelled: finish(.transient)
+                default: break
+                }
+            }
+            deadline = Task { @MainActor in
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                finish(.transient)
+            }
+            box.start()
+        }
+    }
+
+    private func markMacUnlocked(macID: String) {
+        guard case .macLocked(var state) = phase, state.macID == macID else { return }
+        guard deps.key(macID) != nil else {
+            stopMacUnlockPolling()
+            activeMacID = nil
+            phase = .failed("This Mac is no longer paired. Pair again with its QR code.")
+            return
+        }
+        state.macUnlocked = true
+        phase = .macLocked(state)
+        if state.readyToResume {
+            resumeLockedMacSession(state)
+        }
+    }
+
+    /// Explicit user approval on this iPhone to resume SideExtend once macOS reports unlocked.
+    /// Uses Face ID or Touch ID when supported and enrolled; otherwise records explicit manual approval.
+    /// Never unlocks the Mac or collects a Mac password.
+    func approveLockedMacConnection() async {
+        guard case .macLocked(var state) = phase else { return }
+        guard deps.key(state.macID) != nil else {
+            stopMacUnlockPolling()
+            activeMacID = nil
+            phase = .failed("This Mac is no longer paired. Pair again with its QR code.")
+            return
+        }
+        let capability = deps.biometricApprover.capability()
+        if capability.isBiometric {
+            let result = await deps.biometricApprover.approve(macName: state.name)
+            guard case .macLocked(var current) = phase, current.macID == state.macID else { return }
+            guard deps.key(current.macID) != nil else {
+                stopMacUnlockPolling()
+                activeMacID = nil
+                phase = .failed("This Mac is no longer paired. Pair again with its QR code.")
+                return
+            }
+            switch result {
+            case .approved:
+                current.connectionApproved = true
+                current.approvalNotice = nil
+                phase = .macLocked(current)
+                if current.readyToResume { resumeLockedMacSession(current) }
+            case .cancelled(let message), .failed(let message), .unavailable(let message):
+                current.connectionApproved = false
+                current.approvalNotice = message
+                phase = .macLocked(current)
+            }
+        } else {
+            state.connectionApproved = true
+            state.approvalNotice = nil
+            phase = .macLocked(state)
+            if state.readyToResume { resumeLockedMacSession(state) }
+        }
+    }
+
+    private func resumeLockedMacSession(_ state: LockedMacSessionState) {
+        guard state.readyToResume, let receiver, deps.key(state.macID) != nil else { return }
+        stopMacUnlockPolling()
+        startConnection(macID: state.macID, name: state.name, receiver: receiver,
+                        mode: state.mode, route: state.route, fallbackRoutes: state.fallbackRoutes)
+    }
 
     // Test observability
     var attemptNonce: Data? { attempt?.nonce }

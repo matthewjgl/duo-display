@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - Model
 
@@ -414,6 +417,22 @@ enum SessionPanelLayout {
     static let margin: CGFloat = 18
     /// Space kept between the content and the session bubble.
     static let bubbleGap: CGFloat = 6
+    /// iPad: the controls sit in a centred card instead of spanning the screen.
+    static let cardMargin: CGFloat = 28
+    static let cardPadding: CGFloat = 28
+    static let cardCell: CGFloat = 92
+    /// Seven columns leave a free slot beside the six Session and View
+    /// controls, so moving one there never adds a row under the finger.
+    static let cardColumns = 7
+    static let cardShape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+
+    @MainActor static func usesCard(width: CGFloat) -> Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && width >= 600
+        #else
+        return false
+        #endif
+    }
 
     /// As many columns as fit. Accessibility sizes get wide cells, so captions
     /// wrap between words and the grid drops columns instead of clipping.
@@ -460,7 +479,8 @@ enum SessionPanelLayout {
 
     /// Content insets that keep `margin` from every edge and keep clear of
     /// the session bubble, which stays tappable above the panel.
-    static func insets(content: CGRect, avoiding bubble: CGRect?) -> EdgeInsets {
+    static func insets(content: CGRect, avoiding bubble: CGRect?,
+                       margin: CGFloat = SessionPanelLayout.margin) -> EdgeInsets {
         var insets = EdgeInsets(top: margin, leading: margin, bottom: margin, trailing: margin)
         guard let bubble, !bubble.isNull, bubble.intersects(content.insetBy(dx: margin, dy: margin)) else { return insets }
         let depths: [(Edge, CGFloat)] = [
@@ -476,6 +496,53 @@ enum SessionPanelLayout {
         case .bottom: insets.bottom = clearance
         }
         return insets
+    }
+}
+
+/// Where the header and grid sit: across the screen on phones, in a centred
+/// card on iPad. `insets` surround the content, or the card.
+struct SessionPanelMetrics: Equatable {
+    var card: Bool
+    var insets: EdgeInsets
+    var sideHeader: Bool
+    var headerWidth: CGFloat
+    var gridWidth: CGFloat
+    var columns: Int
+    var cell: CGFloat
+
+    var contentWidth: CGFloat { sideHeader ? headerWidth + 28 + gridWidth : gridWidth }
+
+    init(size: CGSize, frame: CGRect, avoiding bubble: CGRect?, accessible: Bool, card: Bool) {
+        self.card = card
+        let landscape = size.width > size.height
+        guard card else {
+            insets = SessionPanelLayout.insets(content: frame, avoiding: bubble)
+            let width = max(0, size.width - insets.leading - insets.trailing)
+            sideHeader = !accessible && landscape && width >= 640
+            headerWidth = sideHeader ? min(280, width * 0.32) : width
+            gridWidth = sideHeader ? width - headerWidth - 28 : width
+            columns = SessionPanelLayout.columns(width: gridWidth, accessibility: accessible)
+            cell = SessionPanelLayout.cellWidth(gridWidth, columns: columns)
+            return
+        }
+        insets = SessionPanelLayout.insets(content: frame, avoiding: bubble, margin: SessionPanelLayout.cardMargin)
+        let side = max(insets.leading, insets.trailing)
+        insets.leading = side
+        insets.trailing = side
+        let room = max(0, size.width - 2 * side - 2 * SessionPanelLayout.cardPadding)
+        sideHeader = !accessible && landscape && room >= 640
+        let header = sideHeader ? min(260, room * 0.32) : 0
+        let gridRoom = sideHeader ? room - header - 28 : room
+        if accessible {
+            columns = SessionPanelLayout.columns(width: gridRoom, accessibility: true)
+            cell = SessionPanelLayout.cellWidth(gridRoom, columns: columns)
+            gridWidth = gridRoom
+        } else {
+            columns = min(SessionPanelLayout.cardColumns, SessionPanelLayout.columns(width: gridRoom, accessibility: false))
+            cell = min(SessionPanelLayout.cardCell, SessionPanelLayout.cellWidth(gridRoom, columns: columns))
+            gridWidth = SessionPanelLayout.width(span: columns, cell: cell)
+        }
+        headerWidth = sideHeader ? header : gridWidth
     }
 }
 
@@ -511,34 +578,15 @@ struct SessionControlPanel: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let insets = SessionPanelLayout.insets(content: geometry.frame(in: .global), avoiding: avoiding)
-            let width = max(0, geometry.size.width - insets.leading - insets.trailing)
-            let accessible = textSize.isAccessibilitySize
-            let sideHeader = !accessible && geometry.size.width > geometry.size.height && width >= 640
-            let headerWidth = sideHeader ? min(280, width * 0.32) : width
-            let gridWidth = sideHeader ? width - headerWidth - 28 : width
-            let columns = SessionPanelLayout.columns(width: gridWidth, accessibility: accessible)
-            let cell = SessionPanelLayout.cellWidth(gridWidth, columns: columns)
+            let metrics = SessionPanelMetrics(size: geometry.size, frame: geometry.frame(in: .global), avoiding: avoiding,
+                                              accessible: textSize.isAccessibilitySize,
+                                              card: SessionPanelLayout.usesCard(width: geometry.size.width))
             ScrollView {
-                Group {
-                    if sideHeader {
-                        HStack(alignment: .top, spacing: 28) {
-                            header.frame(width: headerWidth, alignment: .leading)
-                            grid(columns: columns, cell: cell)
-                            Spacer(minLength: 0)
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 24) {
-                            header
-                            grid(columns: columns, cell: cell)
-                        }
-                    }
-                }
-                .padding(insets)
-                .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .center)
-                // Empty space between and around the controls ends
-                // arranging, or closes the panel.
-                .background(Color.clear.contentShape(Rectangle()).onTapGesture(perform: tapOutside))
+                content(metrics)
+                    .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .center)
+                    // Empty space between and around the controls ends
+                    // arranging, or closes the panel.
+                    .background(Color.clear.contentShape(Rectangle()).onTapGesture(perform: tapOutside))
             }
             .modifier(SessionPanelScrollLock(locked: edit.drag != nil))
         }
@@ -549,6 +597,43 @@ struct SessionControlPanel: View {
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, tapOutside)
         .accessibilityIdentifier("session-panel")
+    }
+
+    @ViewBuilder private func content(_ metrics: SessionPanelMetrics) -> some View {
+        let layout = Group {
+            if metrics.sideHeader {
+                HStack(alignment: .top, spacing: 28) {
+                    header.frame(width: metrics.headerWidth, alignment: .leading)
+                    grid(columns: metrics.columns, cell: metrics.cell)
+                    Spacer(minLength: 0)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 24) {
+                    header
+                    grid(columns: metrics.columns, cell: metrics.cell)
+                }
+            }
+        }
+        if metrics.card {
+            layout
+                .frame(width: metrics.contentWidth, alignment: .leading)
+                .padding(SessionPanelLayout.cardPadding)
+                .background(card)
+                .padding(metrics.insets)
+        } else {
+            layout.padding(metrics.insets)
+        }
+    }
+
+    /// Taps on the card's own empty space only end arranging.
+    private var card: some View {
+        SessionPanelLayout.cardShape
+            .fill(Color.black.opacity(0.38))
+            .overlay(SessionPanelLayout.cardShape.strokeBorder(Color.white.opacity(0.09), lineWidth: 1))
+            .shadow(color: .black.opacity(0.35), radius: 30, y: 12)
+            .contentShape(SessionPanelLayout.cardShape)
+            .onTapGesture { if !edit.isIdle { tapOutside() } }
+            .accessibilityHidden(true)
     }
 
     private func tapOutside() {
@@ -655,7 +740,14 @@ struct SessionControlPanel: View {
         }
         Group {
             if textSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 6) { quality; route }
+                if #available(iOS 16.0, macOS 13.0, *) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 14) { quality; route }.fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: 6) { quality; route }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 6) { quality; route }
+                }
             } else {
                 HStack(spacing: 14) { quality; route }
             }

@@ -40,6 +40,7 @@ enum WireMessage {
     static let updateRequired = "updateRequired"    // Mac -> phone: peer is below the Mac's floor
     static let sleeping = "sleeping"                // phone -> Mac: device locked, reconnect on wake
     static let hostWillSleep = "hostWillSleep"      // Mac -> phone: authenticated stream may pause
+    static let hostLocked = "hostLocked"            // Mac -> phone: Mac session locked; stop video & block input
     static let closing = "closing"                  // phone -> Mac: app quit, end the session for good
     static let streamConfig = "streamConfig"        // Mac -> receiver: selected video operating point
     static let power = "power"                      // Mac -> receiver: shut down (PROTOCOL.md 6.6)

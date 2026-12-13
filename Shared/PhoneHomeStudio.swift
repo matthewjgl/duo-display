@@ -137,14 +137,16 @@ struct PhoneHomeStudio<Footer: View>: View {
     /// screen is filled from the header to the last row of tiles.
     private func stacked(_ size: CGSize) -> some View {
         let margin = margin(size.width)
-        let maxWidth = min(size.width, 760)
+        // A tall iPad widens the column, so the preview and taller tiles take
+        // the height instead of empty bands. Phones and the Duo are unchanged.
+        let maxWidth = min(size.width, max(760, (size.height * 0.75).rounded()))
         let width = maxWidth - 2 * margin
         return ScrollView {
             StudioFill(height: size.height - 16) {
                 header.studioFit(.fixed, gap: 0)
                 heroView.studioFit(.hero(aspect: heroAspect))
                 identity
-                controls(width: width, columns: 4, rowGrowth: 40, anchorLow: true)
+                controls(width: width, columns: 4, rowGrowth: width >= 640 ? 96 : 40, anchorLow: true)
             }
             .padding(.horizontal, margin)
             .padding(.top, 4)
@@ -290,6 +292,9 @@ struct PhoneHomeStudio<Footer: View>: View {
                 .minimumScaleFactor(0.7)
                 .accessibilityAddTraits(.isHeader)
         }
+        #if os(iOS)
+        .modifier(HomePlanLabel())
+        #endif
     }
 
     private var headerButtons: some View {

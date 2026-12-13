@@ -1,0 +1,58 @@
+{
+  "identifier" : "9F41AC41-6C27-4D07-85BC-6071637E532D",
+  "nonRenewingSubscriptions" : [],
+  "products" : [
+    {
+      "displayPrice" : "29.99",
+      "familyShareable" : false,
+      "internalID" : "4100000001",
+      "localizations" : [
+        {
+          "description" : "Unlimited SideExtend sessions with a single purchase.",
+          "displayName" : "SideExtend Unlimited Lifetime",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.matthewjgl.duodisplay.ios.unlimited.lifetime",
+      "referenceName" : "SideExtend Unlimited Lifetime",
+      "type" : "NonConsumable"
+    }
+  ],
+  "settings" : {
+    "_failTransactionsEnabled" : false,
+    "_locale" : "en_US",
+    "_storefront" : "USA",
+    "_storeKitErrors" : []
+  },
+  "subscriptionGroups" : [
+    {
+      "id" : "41000000",
+      "localizations" : [],
+      "name" : "SideExtend Unlimited",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "2.99",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "4100000002",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "Unlimited SideExtend sessions, billed monthly.",
+              "displayName" : "SideExtend Unlimited Monthly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "com.matthewjgl.duodisplay.ios.unlimited.monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "SideExtend Unlimited Monthly",
+          "subscriptionGroupID" : "41000000",
+          "type" : "RecurringSubscription"
+        }
+      ]
+    }
+  ],
+  "version" : { "major" : 3, "minor" : 0 }
+}

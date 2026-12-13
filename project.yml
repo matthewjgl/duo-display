@@ -26,6 +26,7 @@ schemes:
     test:
       targets:
         - OpenSidecariOSUITests
+        - SideExtendPurchaseTests
   OpenSidecarMacReceiver:
     build:
       targets:
@@ -159,6 +160,8 @@ targets:
       - Mac/KeyboardFocusMonitor.swift
       - Mac/PublicDisplayArrangement.swift
       - iOS/TrackpadSpeedControl.swift
+      - iOS/DailyUsage.swift
+      - iOS/UnlimitedStore.swift
       - Mac/DisplayArrangement.swift
       - Mac/OriginRestore.swift
       - Mac/StreamConfiguration.swift
@@ -214,6 +217,7 @@ targets:
       - Shared/SendToMacOutbox.swift
       - Shared/DisplayViewing.swift
       - Shared/RemoteAccess.swift
+      - Shared/MacUnlockFlow.swift
       - Shared/RemoteHostCoordinator.swift
       - Shared/RemoteAccessClient.swift
       - Shared/RemoteQRPairing.swift
@@ -273,6 +277,7 @@ targets:
       path: iOS/Info.plist
       properties:
         NSCameraUsageDescription: SideExtend uses the camera only to scan the pairing QR code shown by SideExtend on your Mac.
+        NSFaceIDUsageDescription: SideExtend uses Face ID to confirm that you want to reconnect to your Mac once it is unlocked. Face ID does not unlock your Mac.
         # The session panel's Screenshot opens the share sheet; Save Image needs this.
         NSPhotoLibraryAddUsageDescription: Save screenshots of your Mac to Photos.
         # Control Deck dictation: speech becomes text on this device and is typed on the Mac.
@@ -311,6 +316,25 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS: ["-weak_framework", "AppIntents", "-weak_framework", "_AppIntents_SwiftUI"]
+  # StoreKit needs an app host. Its local catalog belongs to the test bundle only.
+  SideExtendPurchaseTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: iOSUITests/Purchases
+        excludes: [SideExtend.storekit]
+      - path: iOSUITests/Purchases/SideExtend.storekit
+        buildPhase: resources
+    dependencies:
+      - target: OpenSidecariOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.matthewjgl.duodisplay.ios.purchasetests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SideExtend.app/SideExtend"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TARGETED_DEVICE_FAMILY: "1,2"
   # Simulator UI tests. They launch the app's DEBUG UI preview scenes, which
   # never connect to a Mac.
   OpenSidecariOSUITests:
@@ -318,7 +342,8 @@ targets:
     platform: iOS
     deploymentTarget: "15.0"
     sources:
-      - iOSUITests
+      - path: iOSUITests
+        excludes: [Purchases]
     dependencies:
       - target: OpenSidecariOS
     settings:

@@ -23,7 +23,10 @@ final class RemoteHostCoordinator {
     }
     /// Events a stream reports back; the coordinator checks the attempt.
     struct StreamEvents { let established: (NWEndpoint.Port) -> Void; let ended: (String) -> Void }
-    struct Handle { let stop: () -> Void }
+    struct Handle {
+        let stop: () -> Void
+        var lock: (() -> Void)? = nil
+    }
     enum Path: String { case connecting, usb, direct, relay }
     struct Active: Equatable { let peer: Peer; var path: Path; let started: Date; let attempt: UInt64 }
 
@@ -38,6 +41,10 @@ final class RemoteHostCoordinator {
         /// nil when the Mac can serve a session; otherwise a short reason for the phone
         /// (locked, missing permission, asleep...). Never unlocks or bypasses anything.
         var availability: () -> String?
+        /// True when macOS reports the current user session is locked. Checked only
+        /// after pairing and peer authorization succeed so unpaired/revoked peers
+        /// never learn lock state.
+        var isSessionLocked: () -> Bool = { false }
         var startStream: (StreamRequest, StreamEvents) -> Handle
         var directWindow: TimeInterval = 1.2
         var directAuthenticationTimeout: TimeInterval = 2
@@ -272,6 +279,14 @@ final class RemoteHostCoordinator {
         if session?.local == true, session?.wired == false { endSession("Trusted-phone connections were turned off on the Mac.") }
     }
 
+    /// Called immediately when macOS reports the session locked. Notifies the
+    /// live authenticated stream, stops capture and input, and ends the session.
+    func notifySessionLocked() {
+        guard let current = session else { return }
+        current.stream?.lock?()
+        endSession(RemoteAccess.macLockedReason, tellPhone: true, macLocked: true)
+    }
+
     /// Called only after the LAN control listener verifies the current pair
     /// key and the fresh purpose-specific challenge. The address is the
     /// authenticated socket's actual peer, with the requested listener port.
@@ -286,7 +301,12 @@ final class RemoteHostCoordinator {
             return .init(error: "On the Mac, open SideExtend → Remote Control and allow this phone under Devices.", relay: nil)
         }
         let relay = mailboxStates[peerID] == "Reachable" ? deps.server() : nil
-        if let error = availability(for: request.mode) { return .init(error: error, relay: relay) }
+        if deps.isSessionLocked() {
+            return .init(error: RemoteAccess.macLockedReason, relay: relay, macLocked: true)
+        }
+        if let error = availability(for: request.mode) {
+            return .init(error: error, relay: relay, macLocked: error == RemoteAccess.macLockedReason)
+        }
         if let current = session, current.peer.id != peerID {
             return .init(error: "This Mac is already in a Remote Control session with another device.", relay: relay)
         }
@@ -321,7 +341,7 @@ final class RemoteHostCoordinator {
         session.pendingWiFiStream = connection
         let attempt = session.attempt
         do {
-            session.port = try RemoteLoopbackPort(onConnection: { [weak self] local in
+            session.port = try RemoteLoopbackPort(onConnection: { @Sendable [weak self] local in
                 Task { @MainActor in
                     guard let self, self.isCurrent(attempt), let current = self.session,
                           let network = current.pendingWiFiStream else { local.cancel(); return }
@@ -333,7 +353,7 @@ final class RemoteHostCoordinator {
                         self.endSession("The Wi-Fi stream connection closed.")
                     }
                 }
-            }, onReady: { [weak self] port in
+            }, onReady: { @Sendable [weak self] port in
                 Task { @MainActor in
                     guard let self, self.isCurrent(attempt), let current = self.session, current.stream == nil else { return }
                     self.serveStream(current, at: .hostPort(host: "127.0.0.1", port: port))
@@ -407,10 +427,12 @@ final class RemoteHostCoordinator {
         if signal.kind == .probe {
             // Existing-pair relay link: prove key possession for this nonce; start nothing.
             if deps.allowed(peerID) {
-                let unavailable = deps.availability() ?? session.flatMap { current in
+                let locked = deps.isSessionLocked()
+                let unavailable = locked ? RemoteAccess.macLockedReason : (deps.availability() ?? session.flatMap { current in
                     current.peer.id == peerID ? nil : "The Mac is in a Remote Control session with another device."
-                }
-                reply(.probeOK, to: peerID, keys: keys, request: signal.nonce, reason: unavailable)
+                })
+                let isLocked = locked || unavailable == RemoteAccess.macLockedReason
+                reply(.probeOK, to: peerID, keys: keys, request: signal.nonce, reason: unavailable, macLocked: isLocked ? true : nil)
             }
             else { reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: "Remote Control is turned off for this phone on the Mac.") }
             return
@@ -423,8 +445,12 @@ final class RemoteHostCoordinator {
         guard deps.allowed(peerID) else {
             reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: "Remote Control is turned off for this phone on the Mac."); return
         }
+        if deps.isSessionLocked() {
+            reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: RemoteAccess.macLockedReason, macLocked: true); return
+        }
         if let reason = availability(for: mode) {
-            reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: reason); return
+            reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: reason,
+                  macLocked: reason == RemoteAccess.macLockedReason ? true : nil); return
         }
         if let current = session, current.peer.id != peerID {
             reply(.declined, to: peerID, keys: keys, request: signal.nonce, reason: "This Mac is already in a Remote Control session with another device."); return
@@ -436,12 +462,13 @@ final class RemoteHostCoordinator {
     }
 
     private func reply(_ kind: RemoteSignal.Kind, to peer: String, keys: RemoteAccess.Keys, request: Data,
-                       reason: String? = nil, requiresTailscale: Bool = false) {
+                       reason: String? = nil, requiresTailscale: Bool = false, macLocked: Bool? = nil) {
         let signal = RemoteSignal(kind: kind, from: deps.ownID, to: peer, nonce: RemoteSignal.freshNonce(),
                                   timestamp: Date().timeIntervalSince1970, reason: reason, replyTo: request,
                                   supportsSecondDisplay: kind == .probeOK ? true : nil,
                                   supportsTrackpad: kind == .probeOK ? true : nil,
-                                  supportsPreview: kind == .probeOK ? true : nil, requiresTailscale: requiresTailscale)
+                                  supportsPreview: kind == .probeOK ? true : nil, requiresTailscale: requiresTailscale,
+                                  macLocked: macLocked)
         guard let sealed = try? signal.seal(keys: keys, route: keys.phoneRoute) else { return }
         mailboxes[peer]?.send(to: keys.phoneRoute, sealed)
     }
@@ -509,7 +536,7 @@ final class RemoteHostCoordinator {
         let attempt = session.attempt
         let request = StreamRequest(peer: session.peer, nonce: session.nonce, endpoint: endpoint,
                                     attempt: attempt, mode: session.mode,
-                                    localDesktop: session.local && !session.wired && session.mode == .desktop)
+                                    localDesktop: session.local && !session.wired && session.mode != .trackpad)
         session.stream = deps.startStream(request, StreamEvents(
             established: { [weak self] port in Task { @MainActor in self?.established(attempt, clientPort: port) } },
             ended: { [weak self] reason in Task { @MainActor in
@@ -525,7 +552,11 @@ final class RemoteHostCoordinator {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 guard !Task.isCancelled, let self, self.isCurrent(attempt) else { return }
-                if let reason = self.availability(for: s.mode) { self.endSession(reason, tellPhone: true); return }
+                if self.deps.isSessionLocked() { self.notifySessionLocked(); return }
+                if let reason = self.availability(for: s.mode) {
+                    if reason == RemoteAccess.macLockedReason { self.notifySessionLocked(); return }
+                    self.endSession(reason, tellPhone: true); return
+                }
                 if !self.deps.allowed(peer.id) || (try? self.deps.key(peer.id)) == nil {
                     self.endSession("Remote Control was turned off for this phone on the Mac.", tellPhone: true); return
                 }
@@ -593,7 +624,7 @@ final class RemoteHostCoordinator {
         let localTailnetAddresses = requiresTailscale ? RemoteAccessClient.localCandidates(port: 1, scope: .tailscale)
             .compactMap { RemoteAccess.Server($0)?.host } : []
         let probes = s.candidates.compactMap(RemoteAccess.Server.init).prefix(6).compactMap { candidate -> NWConnection? in
-            let parameters = NWParameters.tcp
+            let parameters = RemoteAccess.lowLatencyTCPParameters()
             if requiresTailscale {
                 guard candidate.webSocketURL == nil, RemoteAccess.isTailscaleAddress(candidate.host),
                       let localHost = localTailnetAddresses.first(where: { $0.contains(":") == candidate.host.contains(":") })
@@ -651,10 +682,11 @@ final class RemoteHostCoordinator {
 
     /// `tellPhone`: send a sealed decline bound to the attempt nonce, so the phone
     /// shows the actual reason (locked, Stop Sharing, capture failed) at once.
-    func endSession(_ reason: String, tellPhone: Bool = false) {
+    func endSession(_ reason: String, tellPhone: Bool = false, macLocked: Bool = false) {
         guard let s = session else { active = nil; return }
         if tellPhone, let key = try? deps.key(s.peer.id) {
-            reply(.declined, to: s.peer.id, keys: RemoteAccess.Keys(pairingKey: key), request: s.nonce, reason: reason)
+            reply(.declined, to: s.peer.id, keys: RemoteAccess.Keys(pairingKey: key), request: s.nonce,
+                  reason: reason, macLocked: macLocked ? true : nil)
         }
         session = nil; active = nil
         s.tearDown()

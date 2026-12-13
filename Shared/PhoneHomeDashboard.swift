@@ -294,6 +294,9 @@ struct PhoneHomeDashboard<Footer: View>: View {
                 .accessibilityAddTraits(.isHeader)
                 .layoutPriority(1)
         }
+        #if os(iOS)
+        .modifier(HomePlanLabel())
+        #endif
     }
 
     private var headerButtons: some View {

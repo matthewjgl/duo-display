@@ -33,6 +33,19 @@ enum StreamQuality: String, CaseIterable {
         }
     }
 
+    static let directDesktopLimit = PhoneStreamingOptions.Quality.high.limits
+        .map { $0.megabits * 1_000_000 } ?? StreamQuality.best.bitrate
+
+    /// A high-density desktop needs more bits per frame to keep text legible
+    /// while scrolling. Preserve Best's 1080p60 budget per pixel up to the
+    /// phone's High preset. Only a healthy Direct link can use the extra room.
+    fileprivate func bitrateLimit(size: PixelSize, fps: Int, localDesktop: Bool) -> Int {
+        guard localDesktop, self == .best else { return bitrate }
+        let pixelsPerSecond = Double(size.width) * Double(size.height) * Double(fps)
+        let scaled = Double(bitrate) * pixelsPerSecond / (1920 * 1080 * 60)
+        return max(bitrate, Int(min(scaled, Double(Self.directDesktopLimit))))
+    }
+
     var label: String {
         switch self {
         case .best: return "Best"
@@ -154,7 +167,8 @@ struct VideoStreamConfiguration: Equatable {
                      receiverCapabilities: [VideoCapability]? = nil,
                      displayMaxFrameRate: Int? = nil,
                      presentable: PixelSize? = nil,
-                     requestedFramesPerSecond: Int = defaultFramesPerSecond) throws -> Self {
+                     requestedFramesPerSecond: Int = defaultFramesPerSecond,
+                     localDesktop: Bool = false) throws -> Self {
         guard source.width > 0, source.height > 0 else { throw SelectionError.invalidSource }
 
         let shown = fit(source, inside: presentable)
@@ -220,7 +234,8 @@ struct VideoStreamConfiguration: Equatable {
                 fps = safeH264FrameRate(width: size.width, height: size.height,
                                         requested: fps)
             }
-            return Self(codec: codec, encodedSize: size, bitrate: quality.bitrate,
+            return Self(codec: codec, encodedSize: size,
+                        bitrate: quality.bitrateLimit(size: size, fps: fps, localDesktop: localDesktop),
                         framesPerSecond: fps)
         }
 
@@ -273,20 +288,23 @@ struct VideoStreamConfiguration: Equatable {
                               receiverCapabilities: [VideoCapability]? = nil,
                               displayMaxFrameRate: Int? = nil,
                               presentable: PixelSize? = nil,
-                              requestedFramesPerSecond: Int = defaultFramesPerSecond) throws -> Self {
+                              requestedFramesPerSecond: Int = defaultFramesPerSecond,
+                              localDesktop: Bool = false) throws -> Self {
         let fromCanvas = try make(source: canvas, quality: quality, codec: codec,
                                   legacyCeiling: legacyCeiling,
                                   receiverCapabilities: receiverCapabilities,
                                   displayMaxFrameRate: displayMaxFrameRate,
                                   presentable: presentable,
-                                  requestedFramesPerSecond: requestedFramesPerSecond)
+                                  requestedFramesPerSecond: requestedFramesPerSecond,
+                                  localDesktop: localDesktop)
         guard panel != canvas,
               let fromPanel = try? make(source: panel, quality: quality, codec: codec,
                                         legacyCeiling: legacyCeiling,
                                         receiverCapabilities: receiverCapabilities,
                                         displayMaxFrameRate: displayMaxFrameRate,
                                         presentable: presentable,
-                                        requestedFramesPerSecond: requestedFramesPerSecond),
+                                        requestedFramesPerSecond: requestedFramesPerSecond,
+                                        localDesktop: localDesktop),
               fromPanel.encodedSize.width <= canvas.width,
               fromPanel.encodedSize.height <= canvas.height,
               fromPanel.encodedSize.width * fromPanel.encodedSize.height
@@ -381,25 +399,54 @@ struct FrameRateLimiter {
     }
 }
 
+/// A rate-controlled encoder may accept the final screen update but emit
+/// nothing. Three more frame slots covered the longest run of skipped outputs
+/// in the 60 Hz scrolling-text test. Never keep encoding an idle screen.
+struct FinalFrameRetry {
+    private(set) var capture: UInt64 = 0
+    private var remaining = 0
+
+    mutating func captured() {
+        capture &+= 1
+        remaining = 3
+    }
+
+    mutating func retryDroppedOutput(for frame: UInt64) -> Bool {
+        guard frame == capture, remaining > 0 else { return false }
+        remaining -= 1
+        return true
+    }
+}
+
 /// Local queue pressure and the phone's frame age both matter. A remote
 /// carrier can buffer video after the Mac's loopback writer has accepted it.
+/// Direct LAN starts no higher than its long-standing rate and climbs to a
+/// higher base only after sustained, clearly healthy receiver reports.
 struct RemoteBitrateRecovery {
+    private static let directStartRate = StreamQuality.best.bitrate
     private let needsReceiverFeedback: Bool
+    private let direct: Bool
     private var step: Int
+    private var boosted = false
+    private var boostHold = 6.0   // two normal recovery intervals at the initial ceiling
     private var lastDrop = -Double.infinity
     private var lastPressure = -Double.infinity
     private var nextReduction = -Double.infinity
     private var nextRecovery = -Double.infinity
     private var lastFeedback = -Double.infinity
     private var healthySince: Double?
+    private var clearSince: Double?
 
     init(needsReceiverFeedback: Bool = false, localDesktop: Bool = false) {
         self.needsReceiverFeedback = needsReceiverFeedback
+        direct = needsReceiverFeedback && localDesktop
         step = needsReceiverFeedback && !localDesktop ? 2 : 0
     }
 
     func target(_ base: Int) -> Int {
-        min(base, max(500_000, base >> step))
+        if boosted { return min(base, StreamQuality.directDesktopLimit) }
+        let ceiling = direct ? min(base, Self.directStartRate) : base
+        return min(ceiling, max(500_000, ceiling >> step))
     }
 
     mutating func backpressure(base: Int, now: Double) -> Int? {
@@ -414,25 +461,42 @@ struct RemoteBitrateRecovery {
     mutating func receiverFeedback(median: Double, p95: Double?, base: Int, now: Double) -> Int? {
         guard median.isFinite, median >= 0 else { return nil }
         let tail = max(median, p95 ?? median)
-        let previousFeedback = lastFeedback
+        let restart = now - lastFeedback > 2.5
         lastFeedback = now
         if median >= 250 || (median >= 160 && tail >= 250) {
             return reduce(base: base, now: now)
         }
-        if median <= 120 && tail <= 200 {
-            if healthySince == nil || now - previousFeedback > 2.5 { healthySince = now }
-        } else {
-            healthySince = nil
+        let clear = median <= 120 && tail <= 200
+        // Allow modest Wi-Fi jitter while restoring the normal rate. Going
+        // higher needs an actual p95 reading and a tighter latency bound.
+        let healthy = clear || (direct && median <= 120 && tail < 250)
+        if restart || !healthy { healthySince = nil }
+        if healthy && healthySince == nil { healthySince = now }
+        if restart || !clear || p95 == nil { clearSince = nil }
+        if clear && p95 != nil && clearSince == nil { clearSince = now }
+        // If the higher rate starts adding lag, drop just the extra detail
+        // before the normal congestion threshold is crossed.
+        if boosted && median > 120 {
+            endBoost()
+            return target(base)
         }
         return nil
     }
 
     mutating func recover(base: Int, now: Double) -> Int? {
-        guard step > 0, now - lastDrop >= 3, now - lastPressure >= 3, now >= nextRecovery else { return nil }
+        guard now - lastDrop >= 3, now - lastPressure >= 3, now >= nextRecovery else { return nil }
         if needsReceiverFeedback {
             guard let healthySince, now - healthySince >= 3, now - lastFeedback <= 2.5 else { return nil }
         }
-        step -= 1
+        if step > 0 {
+            step -= 1
+            // A boost needs clear reports at the rate it climbs from.
+            if clearSince != nil { clearSince = now }
+        } else if direct, !boosted, base > Self.directStartRate, let clearSince, now - clearSince >= boostHold {
+            boosted = true
+        } else {
+            return nil
+        }
         nextRecovery = now + 3
         return target(base)
     }
@@ -440,9 +504,18 @@ struct RemoteBitrateRecovery {
     private mutating func reduce(base: Int, now: Double) -> Int? {
         lastPressure = now
         healthySince = nil
+        clearSince = nil
         guard now >= nextReduction, step < 5 else { return nil }
+        if boosted { endBoost() }
         step += 1
         nextReduction = now + 0.75
         return target(base)
+    }
+
+    private mutating func endBoost() {
+        boosted = false
+        // Avoid repeatedly overloading a marginal link. Give a recovered
+        // network another chance after at most a minute of clear reports.
+        boostHold = min(60, boostHold * 2)
     }
 }

@@ -92,6 +92,7 @@ final class VirtualDisplay {
             return nil
         }
         Log.info("virtual display created: id=\(display.displayID) \(pointsWide)x\(pointsHigh)pt @\(self.scale)x")
+        if !self.temporary { self.ensureNotMirrored() }
 
         // macOS defaults the new display to its 1x mode AND can restore a
         // stale saved mode for this serial asynchronously, seconds after the
@@ -344,7 +345,7 @@ final class VirtualDisplay {
     /// builds a VirtualDisplay (it captures the main display instead), so an
     /// extend display in a mirror set is always wrong — safe to always undo.
     /// The phone desktop (`temporary`) is mirrored on purpose and opts out.
-    private func ensureNotMirrored() {
+    func ensureNotMirrored() {
         let id = display.displayID
         // boolean_t is Int32: CoreGraphics returns 1 for mirrored, 0 for not mirrored,
         // and -1 for unknown/unregistered display IDs. Checking `!= 0` treats missing

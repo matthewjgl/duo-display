@@ -24,6 +24,8 @@ struct SessionControlOverlay: View {
     @State private var bubbleFrame: CGRect?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let hitDiameter: CGFloat = 48
+    /// iPad's rounded glass meets the screen edge; keep the bubble clear of it.
+    private var glassMargin: CGFloat { UIDevice.current.userInterfaceIdiom == .pad ? 16 : 0 }
     private var position: SessionControlPosition { .init(x: x, y: y) }
 
     var body: some View {
@@ -58,6 +60,7 @@ struct SessionControlOverlay: View {
             let area = CGRect(x: horizontal.leading, y: safe.top,
                               width: max(0, geometry.size.width - horizontal.leading - horizontal.trailing),
                               height: max(0, geometry.size.height - safe.top - safe.bottom))
+                .insetBy(dx: glassMargin, dy: glassMargin)
             let occlusions = touchOcclusions(in: geometry)
             ZStack(alignment: .topLeading) {
                 handle(in: area, occlusions: occlusions)

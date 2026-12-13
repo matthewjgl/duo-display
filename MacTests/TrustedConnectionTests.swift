@@ -32,6 +32,62 @@ import Combine
 
 @MainActor
 final class TrustedConnectionTests: XCTestCase {
+    func testDirectDesktopMovesVideoAndInputWhileTheInterfaceIsBusy() async throws {
+        let key = SymmetricKey(size: .bits256)
+        let suite = "DirectDesktop-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let mac = TrustedConnections(ownID: "mac", lookup: { $0 == "phone" ? key : nil },
+                                     peers: { ["phone"] }, preferences: defaults, publishService: { _, _ in })
+        let phone = TrustedConnections(ownID: "phone", lookup: { $0 == "mac" ? key : nil },
+                                       peers: { ["mac"] }, preferences: defaults)
+        var carrier: NWConnection?
+        defer {
+            carrier?.cancel()
+            mac.shutdown()
+            phone.shutdown()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        mac.remoteHandler = { peer, request in
+            XCTAssertEqual(peer, "phone")
+            XCTAssertTrue(request.streamOnControl)
+            return .init(error: nil, relay: nil, attachWiFiStream: { carrier = $0 })
+        }
+        mac.serve(name: "Direct desktop test") { _, _, _ in "Unexpected display request" }
+        for _ in 0..<100 {
+            if mac.listeningPort(for: "phone") != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let port = try XCTUnwrap(mac.listeningPort(for: "phone"))
+        let reply = await phone.requestRemoteControl(from: "mac", desktop: (Data(repeating: 1, count: 16), port),
+                                                     endpoint: .hostPort(host: "127.0.0.1", port: port),
+                                                     streamOnControl: true)
+        let client = try XCTUnwrap(reply?.controlStream)
+        defer { client.cancel() }
+        for _ in 0..<100 {
+            if carrier != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let server = try XCTUnwrap(carrier)
+        Self.exchangeWhileMainIsBusy(server: server, client: client)
+    }
+
+    // Deliberately keep the main thread occupied, just as a synchronous layout
+    // pass would. Both directions of the established stream must still progress.
+    private nonisolated static func exchangeWhileMainIsBusy(server: NWConnection, client: NWConnection) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let video = Data(repeating: 0xA5, count: 16_384)
+        let input = Data([0x01])
+        let finished = DispatchSemaphore(value: 0)
+        server.receive(minimumIncompleteLength: 1, maximumLength: 1) { data, _, _, _ in
+            if data == input { finished.signal() }
+        }
+        client.receive(minimumIncompleteLength: video.count, maximumLength: video.count) { data, _, _, _ in
+            if data == video { client.send(content: input, completion: .contentProcessed { _ in }) }
+        }
+        server.send(content: video, completion: .contentProcessed { _ in })
+        XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
+    }
+
     func testSecondDisplayUsesAnotherQRAddressAndStopsAtAuthenticatedRefusal() async throws {
         let macID = UUID().uuidString, phoneID = UUID().uuidString
         let key = SymmetricKey(size: .bits256)

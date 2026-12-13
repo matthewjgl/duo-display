@@ -62,14 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainWindow.updater = updater
         let presentation = SenderController.shared.presentation
         NSApp.setActivationPolicy(presentation == .dock ? .regular : .accessory)
-        let defaults = UserDefaults.standard
         let permissions = PermissionSnapshot(screenRecording: CGPreflightScreenCaptureAccess(),
                                              deviceControl: InputInjector.hasInputControlPermission,
                                              phoneKeyboard: AXIsProcessTrusted())
-        // Installs that already finished the old one-time setup keep their choices.
-        let earlierSetupKey = "duo.hasShownInitialSetup"
-        if defaults.bool(forKey: earlierSetupKey) && permissions.requiredGranted { PermissionSetupGuide.finish() }
-        defaults.set(true, forKey: earlierSetupKey)
         if PermissionSetupGuide.shouldRun(permissions) {
             MainWindow.show(initialPage: .permissions, guidedSetup: true)
         } else if presentation != .menuBar {
@@ -615,6 +610,25 @@ final class SenderController: ObservableObject {
         trustedLifecycleObservers.append(workspace.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.trustedSessionUnavailable = true
+                TrustedConnections.shared.recoverAfterEnvironmentChange()
+                RemoteAccessHost.shared.refresh()
+            }
+        })
+        let distributed = DistributedNotificationCenter.default()
+        trustedLifecycleObservers.append(distributed.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                RemoteAccessHost.shared.handleSessionLocked()
+                for session in self?.sessions ?? [] {
+                    session.sender.handleMacSessionLocked()
+                }
+            }
+        })
+        trustedLifecycleObservers.append(distributed.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.trustedSessionUnavailable = false
+                for session in self?.sessions ?? [] {
+                    session.sender.handleMacSessionUnlocked()
+                }
                 TrustedConnections.shared.recoverAfterEnvironmentChange()
                 RemoteAccessHost.shared.refresh()
             }
@@ -1909,7 +1923,8 @@ struct ContentView: View {
         self.controller = controller
         self.updater = updater
         _page = State(initialValue: initialPage)
-        _setupGuide = StateObject(wrappedValue: PermissionSetupGuide(active: guidedSetup))
+        _setupGuide = StateObject(wrappedValue: PermissionSetupGuide(
+            active: guidedSetup, setRemoteControl: { RemoteAccessHost.shared.setEnabled($0) }))
     }
 
     private var missingPermissions: Int {
@@ -2249,12 +2264,32 @@ struct ContentView: View {
 
 
         }
+        DuoMacCard("About SideExtend", symbol: "info.circle") {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Installed version")
+                    Text("Use this version and build number when testing or reporting an issue.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(MacAppVersion.current)
+                    .font(.callout.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+            }
+            if let updater {
+                CheckForUpdatesView(updater: updater)
+            }
+        }
         }
     }
 
     private var permissionsPage: some View {
         VStack(alignment: .leading, spacing: 20) {
-        if setupGuide.active { setupIntro }
+        if setupGuide.remoteControlChoicePending {
+            RemoteControlChoiceCard { setupGuide.chooseRemoteControl($0) }
+        } else if setupGuide.active { setupIntro }
         DuoMacCard("Allow the connection", symbol: "lock.shield") {
                     permissionRow(
                         "Screen Recording",
@@ -2288,7 +2323,9 @@ struct ContentView: View {
         }
         }
         .onAppear {
-            recheckLocalNetwork()
+            // The Local Network check can raise the system alert, so a new setup
+            // waits for the Remote Control answer; the guide's first step runs it.
+            if !setupGuide.remoteControlChoicePending { recheckLocalNetwork() }
             guard setupGuide.active else { return }
             setupGuide.snapshot = { [permissions] in
                 permissions.refresh()

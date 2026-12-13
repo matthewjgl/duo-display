@@ -8,6 +8,14 @@ import CryptoKit
 final class TrustedConnections: ObservableObject {
     static let shared = TrustedConnections()
     static let service = "_duoconnect._tcp"
+
+    // A Wi-Fi control connection can become the video/input carrier after
+    // authentication. Network keeps its start queue for the socket's lifetime.
+    // Keep each socket independent of UI work on both ends of the stream.
+    private static func startControlConnection(_ connection: NWConnection) {
+        connection.start(queue: DispatchQueue(label: "SideExtend.paired-control", qos: .userInitiated))
+    }
+
     @Published private(set) var macs: [NWBrowser.Result] = []
     @Published private(set) var status = ""
     @Published private(set) var lastFailure: String?
@@ -64,6 +72,7 @@ final class TrustedConnections: ObservableObject {
         let error: String?
         let relay: RemoteAccess.Server?
         var status = MacStatusReport()
+        var macLocked = false
         /// The phone's measured round trip from proof to reply. Never sent.
         var latencyMs: Double?
         /// Local handoff only. This runs after the acceptance reply is written.
@@ -72,6 +81,7 @@ final class TrustedConnections: ObservableObject {
         var object: [String: Any] {
             var response: [String: Any] = ["accepted": error == nil]
             if let error { response["message"] = error }
+            if macLocked { response["macLocked"] = true }
             if let relay { response["relay"] = relay.text }
             if attachWiFiStream != nil { response["wifiStreamOnControlV1"] = true }
             if let battery = status.battery { response["battery"] = battery.percent; response["charging"] = battery.charging }
@@ -102,7 +112,7 @@ final class TrustedConnections: ObservableObject {
             }
             return RemoteReply(error: accepted ? nil : (response["message"] as? String ?? "Remote Control is unavailable."),
                                relay: (response["relay"] as? String).flatMap(RemoteAccess.Server.init),
-                               status: status, latencyMs: latencyMs)
+                               status: status, macLocked: response["macLocked"] as? Bool == true, latencyMs: latencyMs)
         }
     }
     var remoteHandler: ((String, RemoteRequest) -> RemoteReply)?
@@ -508,7 +518,8 @@ final class TrustedConnections: ObservableObject {
                                     guard let handler = self.remoteHandler,
                                           let nonce = (message["session"] as? String).flatMap({ Data(base64Encoded: $0) }),
                                           nonce.count == 16 else { throw RequestError.invalid }
-                                    let mode: RemoteAccess.Mode = purpose == .remoteTrackpad ? .trackpad : .desktop
+                                    let mode: RemoteAccess.Mode = purpose == .remoteTrackpad ? .trackpad
+                                        : (message["mode"] as? String == RemoteAccess.Mode.secondDisplay.rawValue ? .secondDisplay : .desktop)
                                     let onControl = message["wifiStreamOnControlV1"] as? Bool == true
                                     let streamEndpoint = RemoteAccess.localStreamEndpoint(
                                         peer: endpoint, session: nonce, advertised: !onControl && message["bonjourStream"] as? Bool == true,
@@ -538,7 +549,7 @@ final class TrustedConnections: ObservableObject {
                     default: break
                     }
                 }
-                c.start(queue: .main)
+                Self.startControlConnection(c)
             }
         }
         server.stateUpdateHandler = { [weak self, weak server] state in
@@ -688,6 +699,7 @@ final class TrustedConnections: ObservableObject {
             if let desktop {
                 message["session"] = desktop.nonce.base64EncodedString()
                 message["port"] = Int(desktop.port.rawValue)
+                if mode == .secondDisplay { message["mode"] = mode.rawValue }
                 if peerToPeerStreamAdvertised { message["bonjourStream"] = true }
                 if streamOnControl { message["wifiStreamOnControlV1"] = true }
             }
@@ -859,7 +871,7 @@ final class TrustedConnections: ObservableObject {
     static func ready(_ connection: NWConnection) async -> Bool {
         let connected = await ready { report in
             connection.stateUpdateHandler = report
-            connection.start(queue: .main)
+            startControlConnection(connection)
         }
         connection.stateUpdateHandler = nil
         return connected
@@ -905,6 +917,7 @@ final class TrustedConnections: ObservableObject {
     /// pairing. The selected Mac must complete the fresh TLS/challenge exchange.
     @discardableResult
     private func beginConnectIntent(_ peer: String, receiver: StreamReceiver, onNearbyUnavailable: (() -> Void)? = nil) -> Bool {
+        guard receiver.requestSessionAccess() else { return false }
         if remoteOwnsListener() { onLocalTakeover() }   // explicit local choice wins
         guard !connecting, awaitingPairedMac == nil, !receiver.connected else { return false }
         guard (try? lookup(peer)) != nil else {

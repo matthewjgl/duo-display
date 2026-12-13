@@ -14,6 +14,19 @@ import CoreImage.CIFilterBuiltins
 
     // MARK: Behavior
 
+    func testMacAppVersionFormatsMarketingVersionAndBuildNumber() {
+        XCTAssertEqual(
+            MacAppVersion.label(info: ["CFBundleShortVersionString": "1.0.50", "CFBundleVersion": "64"]),
+            "1.0.50 (64)")
+        XCTAssertEqual(
+            MacAppVersion.label(info: ["CFBundleShortVersionString": "1.0.50"]),
+            "1.0.50")
+        XCTAssertEqual(
+            MacAppVersion.label(info: ["CFBundleVersion": "64"]),
+            "Build 64")
+        XCTAssertEqual(MacAppVersion.label(info: nil), "Unknown")
+    }
+
     func testCardsStayDarkInALightWindow() throws {
         let width: CGFloat = 420
         let view = DuoMacCard("Allow the connection", symbol: "lock.shield") {

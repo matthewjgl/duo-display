@@ -236,6 +236,50 @@ final class DisplayViewingTests: XCTestCase {
         XCTAssertNil(DisplayViewPreference(follow: true, selection: nil).restoreRequest(for: state(follow: true)))
     }
 
+    func testSecondDisplayStartupDefaultsToOwnDisplayWithFollowMouseOff() {
+        let savedFollow = DisplayViewPreference(follow: true, selection: nil)
+        let savedMain = DisplayViewPreference(follow: false, selection: "UUID-MAIN")
+
+        // When the Mac already reports the extended display with Follow Mouse off,
+        // Second Display does not restore Follow Mouse or another display.
+        XCTAssertNil(StreamReceiver.initialDisplayViewRequest(
+            for: state(viewing: DisplayViewWire.ownToken, follow: false),
+            secondDisplay: true, preference: savedFollow))
+        XCTAssertNil(StreamReceiver.initialDisplayViewRequest(
+            for: state(viewing: DisplayViewWire.ownToken, follow: false),
+            secondDisplay: true, preference: savedMain))
+
+        // If the Mac starts on another display or with Follow Mouse on, Second Display
+        // switches back to its own extended display with Follow Mouse off.
+        XCTAssertEqual(
+            StreamReceiver.initialDisplayViewRequest(
+                for: state(viewing: "UUID-MAIN", follow: true),
+                secondDisplay: true, preference: savedFollow),
+            DisplayViewRequest(target: DisplayViewWire.ownToken, follow: false, restore: true))
+        XCTAssertEqual(
+            StreamReceiver.initialDisplayViewRequest(
+                for: state(viewing: DisplayViewWire.ownToken, follow: true),
+                secondDisplay: true, preference: savedFollow),
+            DisplayViewRequest(follow: false, restore: true))
+        XCTAssertEqual(
+            StreamReceiver.initialDisplayViewRequest(
+                for: state(viewing: "UUID-MAIN", follow: false),
+                secondDisplay: true, preference: savedMain),
+            DisplayViewRequest(target: DisplayViewWire.ownToken, restore: true))
+
+        // Regular Remote Control keeps restoring saved preferences as before.
+        XCTAssertEqual(
+            StreamReceiver.initialDisplayViewRequest(
+                for: state(viewing: DisplayViewWire.ownToken, follow: false),
+                secondDisplay: false, preference: savedFollow),
+            DisplayViewRequest(follow: true, restore: true))
+        XCTAssertEqual(
+            StreamReceiver.initialDisplayViewRequest(
+                for: state(viewing: DisplayViewWire.ownToken, follow: false),
+                secondDisplay: false, preference: savedMain),
+            DisplayViewRequest(target: "UUID-MAIN", restore: true))
+    }
+
     // MARK: Keyboard focus region (AX field → video frame)
 
     func testFocusRegionOnOwnDisplayIsUnchangedFromLegacyNormalization() {
